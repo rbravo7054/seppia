@@ -1,3 +1,9 @@
+> **Experimental native multi-slot serving:** Our implementation is on the [`multislot-v0.6.3`](https://github.com/rbravo7054/seppia/tree/multislot-v0.6.3) branch. It shares model weights across independent Qwen4 serving slots; two slots have been validated on Linux with an RTX 3090.
+>
+> [Build and launch](https://github.com/rbravo7054/seppia/blob/multislot-v0.6.3/docs/multislot/BUILD.md) · [Measured results](https://github.com/rbravo7054/seppia/blob/multislot-v0.6.3/docs/multislot/BENCHMARKS.md) · [Design](https://github.com/rbravo7054/seppia/blob/multislot-v0.6.3/docs/multislot/DESIGN.md)
+>
+> The original upstream documentation follows. Use the multi-slot branch and its build guide for this fork.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">
