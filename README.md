@@ -18,6 +18,19 @@ Upstream is [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia). The engin
 
 Multi-slot mode currently requires the Qwen4 model family and an explicit fixed context. The CUDA path rejects unsupported families instead of pretending they have multiple slots.
 
+## Size of the enhancement
+
+Compared with upstream `d42194aed7479cf794520764b5d1d5e0fd26c704`, the published multi-slot implementation at `bce0ae5fc1020c80117af3a257e6f5a37af939c7` has the following Git diff line counts:
+
+| Area | Added | Removed | Net increase |
+| --- | ---: | ---: | ---: |
+| Engine (`src/`, `include/`) | 2,210 | 873 | 1,337 |
+| Tests | 277 | 0 | 277 |
+| Benchmark tools and launcher | 458 | 0 | 458 |
+| **Total** | **2,945** | **873** | **2,072** |
+
+Counts come from `git diff --numstat` and include comments and blank lines. Documentation and benchmark data are excluded. Some added lines replace existing code, so additions are not all new functionality.
+
 ## Measured results
 
 All figures below use the existing Unsloth **UD-Q4_K_XL** weights and **Q8_0 PLE** table, FP8 KV and DFlash2. No expert skipping or output-forcing bias was enabled. Natural-output performance tests used temperature 0 and thinking disabled.
