@@ -1,0 +1,147 @@
+Executing workflow step 1 of 3: configure preset "cpu-tests"
+
+Preset CMake variables:
+
+  CMAKE_BUILD_TYPE="Release"
+  SEPPIA_BUILD_CLI="OFF"
+  SEPPIA_BUILD_TESTS="ON"
+  SEPPIA_ENABLE_CUDA="OFF"
+
+-- Configuring done (0.0s)
+-- Generating done (0.1s)
+-- Build files have been written to: <tested-source>/build-cpu
+
+Executing workflow step 2 of 3: build preset "cpu-tests"
+
+[  1%] Built target seppia_utf8proc
+[  5%] Built target seppia_third_party_spdlog
+[ 25%] Built target seppia_webp
+[ 38%] Built target seppia_xgrammar
+[ 41%] Built target seppia_core_host
+[ 45%] Built target seppia_jinja
+[ 46%] Built target seppia_weights
+[ 47%] Built target seppia_gpu_host
+[ 48%] Built target seppia_tier_host
+[ 51%] Built target seppia_text
+[ 52%] Built target seppia_image
+[ 53%] Built target test_design_headers
+[ 54%] Built target test_core_parse_math
+[ 55%] Built target test_core_safetensors
+[ 55%] Built target test_core_gguf
+[ 56%] Built target test_core_layout_pack
+[ 57%] Built target test_core_os_memory
+[ 58%] Built target test_os_cgroup_mem_info
+[ 59%] Built target test_weights_policy
+[ 60%] Built target test_gpu_profile
+[ 61%] Built target test_kv_math
+[ 61%] Built target test_kv_sealkv
+[ 62%] Built target test_tier_host
+[ 62%] Built target test_serve_auth
+[ 63%] Built target test_disk_tier
+[ 64%] Built target test_text_pyjson
+[ 65%] Built target test_image_decode
+[ 67%] Built target test_cli_ppl
+[ 70%] Built target seppia_model_inkling2_host
+[ 72%] Built target seppia_model_qwen4_host
+[ 73%] Built target test_edit_parser
+[ 74%] Built target test_model_name_map
+[ 75%] Built target test_text_tokenizer
+[ 76%] Built target test_text_stream
+[ 77%] Built target test_text_grammar
+[ 79%] Built target seppia_models_common_host
+[ 80%] Built target test_draft_suffix
+[ 82%] Built target seppia_engine_host
+[ 83%] Built target test_model_nvfp4_reorder
+[ 84%] Built target test_qcache
+[ 85%] Built target test_models_registry
+[ 86%] Built target test_models_qwen4
+[ 87%] Built target test_models_dflash2
+[ 89%] Built target test_engine_options
+[ 90%] Built target test_engine_scheduler
+[ 91%] Built target test_bench_suite
+[ 95%] Built target seppia_serve
+[ 96%] Built target test_serve_stats_http
+[ 97%] Built target test_serve_openai_spec
+[ 98%] Built target test_concurrency
+[100%] Built target test_cli_hud
+
+Executing workflow step 3 of 3: test preset "cpu-tests"
+
+Test project <tested-source>/build-cpu
+      Start  1: design_headers
+ 1/35 Test  #1: design_headers ...................   Passed    0.00 sec
+      Start  2: core_parse_math
+ 2/35 Test  #2: core_parse_math ..................   Passed    0.01 sec
+      Start  3: core_safetensors
+ 3/35 Test  #3: core_safetensors .................   Passed    0.01 sec
+      Start  4: core_gguf
+ 4/35 Test  #4: core_gguf ........................   Passed    0.01 sec
+      Start  5: core_layout_pack
+ 5/35 Test  #5: core_layout_pack .................   Passed    0.00 sec
+      Start  6: core_os_memory
+ 6/35 Test  #6: core_os_memory ...................   Passed    0.02 sec
+      Start  7: os_cgroup_mem_info
+ 7/35 Test  #7: os_cgroup_mem_info ...............   Passed    0.01 sec
+      Start  8: weights_policy
+ 8/35 Test  #8: weights_policy ...................   Passed    0.00 sec
+      Start  9: gpu_profile
+ 9/35 Test  #9: gpu_profile ......................   Passed    0.00 sec
+      Start 10: kv_math
+10/35 Test #10: kv_math ..........................   Passed    0.00 sec
+      Start 11: kv_sealkv
+11/35 Test #11: kv_sealkv ........................   Passed    0.01 sec
+      Start 12: tier_host
+12/35 Test #12: tier_host ........................   Passed    0.00 sec
+      Start 13: serve_auth
+13/35 Test #13: serve_auth .......................   Passed    0.00 sec
+      Start 14: draft_suffix
+14/35 Test #14: draft_suffix .....................   Passed    1.07 sec
+      Start 15: disk_tier
+15/35 Test #15: disk_tier ........................   Passed    0.01 sec
+      Start 16: edit_parser
+16/35 Test #16: edit_parser ......................   Passed    0.02 sec
+      Start 17: model_name_map
+17/35 Test #17: model_name_map ...................   Passed    0.00 sec
+      Start 18: model_nvfp4_reorder
+18/35 Test #18: model_nvfp4_reorder ..............   Passed    0.01 sec
+      Start 19: qcache
+19/35 Test #19: qcache ...........................   Passed    0.01 sec
+      Start 20: models_registry
+20/35 Test #20: models_registry ..................   Passed    0.02 sec
+      Start 21: models_qwen4
+21/35 Test #21: models_qwen4 .....................   Passed    0.01 sec
+      Start 22: models_dflash2
+22/35 Test #22: models_dflash2 ...................   Passed    0.01 sec
+      Start 23: text_pyjson
+23/35 Test #23: text_pyjson ......................   Passed    0.01 sec
+      Start 24: text_tokenizer
+24/35 Test #24: text_tokenizer ...................   Passed    0.01 sec
+      Start 25: text_stream
+25/35 Test #25: text_stream ......................   Passed    0.04 sec
+      Start 26: text_grammar
+26/35 Test #26: text_grammar .....................   Passed    0.03 sec
+      Start 27: image_decode
+27/35 Test #27: image_decode .....................   Passed    0.07 sec
+      Start 28: engine_options
+28/35 Test #28: engine_options ...................   Passed    0.05 sec
+      Start 29: engine_scheduler
+29/35 Test #29: engine_scheduler .................   Passed    0.05 sec
+      Start 30: serve_stats_http
+30/35 Test #30: serve_stats_http .................   Passed    0.19 sec
+      Start 31: serve_openai_spec
+31/35 Test #31: serve_openai_spec ................   Passed    0.18 sec
+      Start 32: concurrency
+32/35 Test #32: concurrency ......................   Passed    0.35 sec
+      Start 33: bench_suite
+33/35 Test #33: bench_suite ......................   Passed    0.18 sec
+      Start 34: cli_ppl
+34/35 Test #34: cli_ppl ..........................   Passed    0.01 sec
+      Start 35: cli_hud
+35/35 Test #35: cli_hud ..........................   Passed    0.01 sec
+
+100% tests passed, 0 tests failed out of 35
+
+Label Time Summary:
+cpu    =   2.41 sec*proc (35 tests)
+
+Total Test time (real) =   2.44 sec

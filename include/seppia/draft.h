@@ -84,6 +84,11 @@ class Drafter {
     virtual int max_tokens() const noexcept = 0;
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
+    virtual std::size_t shared_device_bytes() const noexcept { return 0; }
+    virtual std::unique_ptr<Drafter> make_additional_slot(const SharedWeights&,
+                                                          Stream) const {
+        return nullptr;
+    }
 
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
     virtual void reset(Stream stream) = 0;
@@ -127,6 +132,7 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings,
                               const gpu::Facts& facts, bool use_cuda_graphs,
                               const std::filesystem::path& model_path,
                               const SharedWeights* shared_weights,
-                              int max_ctx_tokens, Stream stream);
+                              int max_ctx_tokens, Stream stream,
+                              bool share_loaded_weights = false);
 
 }  // namespace seppia::draft

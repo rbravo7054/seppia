@@ -133,13 +133,9 @@ int rev_match_len(const int32_t* toks, uint32_t pos, std::span<const int32_t> ct
 
 }
 
-SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
-    : cap_tokens_(std::max(cap_tokens, 64)),
-      placeholder_id_(placeholder_id),
-      head_(static_cast<std::size_t>(k_suffix_buckets), -1),
-      head_gen_(static_cast<std::size_t>(k_suffix_buckets), 0) {}
-
-void SuffixIndex::load_corpus(const std::filesystem::path& path) {
+std::shared_ptr<const SuffixCorpusView> SuffixCorpusView::load(
+    const std::filesystem::path& path) {
+    auto view = std::shared_ptr<SuffixCorpusView>(new SuffixCorpusView());
     os::MappedFile mf(path);
     if (mf.size() < sizeof(SuffixCorpusHeader)) {
         throw std::runtime_error(path.string() + ": suffix corpus too small");
@@ -181,16 +177,35 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
         throw std::runtime_error(path.string() + ": corrupt suffix corpus SA bounds");
     }
 
-    corpus_file_ = std::move(mf);
-    corpus_tokens_ = toks;
-    corpus_sa_ = sa;
-    corpus_tokens_n_ = hdr.num_tokens;
-    corpus_entries_ = hdr.num_entries;
+    view->file_ = std::move(mf);
+    view->tokens_ = toks;
+    view->sa_ = sa;
+    view->tokens_n_ = hdr.num_tokens;
+    view->entries_ = hdr.num_entries;
     uint64_t fp = math::fnv1a64("seppia.draft.suffix.corpus.v1");
     fp = math::hash_combine(fp, hdr.num_tokens);
     fp = math::hash_combine(fp, hdr.num_entries);
-    fp = math::hash_combine(fp, static_cast<uint64_t>(corpus_file_.size()));
-    corpus_fp_ = fp;
+    fp = math::hash_combine(fp, static_cast<uint64_t>(view->file_.size()));
+    view->fingerprint_ = fp;
+    return view;
+}
+
+SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id,
+                         std::shared_ptr<const SuffixCorpusView> corpus)
+    : cap_tokens_(std::max(cap_tokens, 64)),
+      placeholder_id_(placeholder_id),
+      head_(static_cast<std::size_t>(k_suffix_buckets), -1),
+      head_gen_(static_cast<std::size_t>(k_suffix_buckets), 0),
+      corpus_(std::move(corpus)) {}
+
+void SuffixIndex::load_corpus(const std::filesystem::path& path) {
+    corpus_ = SuffixCorpusView::load(path);
+}
+
+bool SuffixIndex::has_corpus() const noexcept { return corpus_ && corpus_->entry_count() > 0; }
+
+uint64_t SuffixIndex::corpus_fingerprint() const noexcept {
+    return corpus_ ? corpus_->fingerprint() : 0;
 }
 
 void SuffixIndex::bump_gen() noexcept {
@@ -324,15 +339,15 @@ SuffixWideMatch SuffixIndex::lookup_tier1(std::span<const int32_t> ctx,
 SuffixWideMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx,
                                           std::span<int32_t> out_tokens) const noexcept {
     SuffixWideMatch empty{};
-    if (corpus_entries_ == 0 || ctx.size() < 3 || out_tokens.empty()) return empty;
+    if (!corpus_ || corpus_->entries_ == 0 || ctx.size() < 3 || out_tokens.empty()) return empty;
 
     uint64_t lo = 0;
-    uint64_t hi = corpus_entries_;
+    uint64_t hi = corpus_->entries_;
     while (lo < hi) {
         const uint64_t mid = lo + (hi - lo) / 2;
-        const uint32_t p = corpus_sa_[mid];
-        if (p < corpus_tokens_n_ &&
-            compare_rev_query(corpus_tokens_, p, ctx, k_suffix_max_match, placeholder_id_) < 0) {
+        const uint32_t p = corpus_->sa_[mid];
+        if (p < corpus_->tokens_n_ &&
+            compare_rev_query(corpus_->tokens_, p, ctx, k_suffix_max_match, placeholder_id_) < 0) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -340,36 +355,36 @@ SuffixWideMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx,
     }
 
     int best_ml = 0;
-    if (lo < corpus_entries_ && corpus_sa_[lo] < corpus_tokens_n_) {
+    if (lo < corpus_->entries_ && corpus_->sa_[lo] < corpus_->tokens_n_) {
         best_ml = std::max(best_ml,
-                           rev_match_len(corpus_tokens_, corpus_sa_[lo], ctx, k_suffix_max_match, placeholder_id_));
+                           rev_match_len(corpus_->tokens_, corpus_->sa_[lo], ctx, k_suffix_max_match, placeholder_id_));
     }
-    if (lo > 0 && corpus_sa_[lo - 1] < corpus_tokens_n_) {
+    if (lo > 0 && corpus_->sa_[lo - 1] < corpus_->tokens_n_) {
         best_ml = std::max(
-            best_ml, rev_match_len(corpus_tokens_, corpus_sa_[lo - 1], ctx, k_suffix_max_match, placeholder_id_));
+            best_ml, rev_match_len(corpus_->tokens_, corpus_->sa_[lo - 1], ctx, k_suffix_max_match, placeholder_id_));
     }
     if (best_ml < 3) return empty;
 
     std::array<std::size_t, k_max_ties> ties{};
     int n_ties = 0;
     auto try_add = [&](uint64_t idx) noexcept -> bool {
-        const uint32_t p = corpus_sa_[idx];
-        if (static_cast<uint64_t>(p) + 1 >= corpus_tokens_n_ || corpus_tokens_[p + 1] < 0) {
+        const uint32_t p = corpus_->sa_[idx];
+        if (static_cast<uint64_t>(p) + 1 >= corpus_->tokens_n_ || corpus_->tokens_[p + 1] < 0) {
             return true;
         }
-        if (rev_match_len(corpus_tokens_, p, ctx, k_suffix_max_match, placeholder_id_) < best_ml) return false;
+        if (rev_match_len(corpus_->tokens_, p, ctx, k_suffix_max_match, placeholder_id_) < best_ml) return false;
         if (n_ties < k_max_ties) ties[static_cast<std::size_t>(n_ties++)] = p;
         return n_ties < k_max_ties;
     };
 
-    for (uint64_t r = lo; r < corpus_entries_ && n_ties < k_max_ties; ++r) {
+    for (uint64_t r = lo; r < corpus_->entries_ && n_ties < k_max_ties; ++r) {
         if (!try_add(r)) break;
     }
     for (uint64_t l = lo; l > 0 && n_ties < k_max_ties; --l) {
         if (!try_add(l - 1)) break;
     }
     if (n_ties == 0) return empty;
-    return pick_continuation(corpus_tokens_, static_cast<std::size_t>(corpus_tokens_n_), ties,
+    return pick_continuation(corpus_->tokens_, static_cast<std::size_t>(corpus_->tokens_n_), ties,
                              n_ties, best_ml, out_tokens, true);
 }
 
@@ -384,7 +399,7 @@ SuffixWideMatch SuffixIndex::lookup_wide(std::span<const int32_t> context,
     if (cap <= 0) return {};
     const std::span<int32_t> dst = out_tokens.first(static_cast<std::size_t>(cap));
     const SuffixWideMatch m1 = lookup_tier1(context, dst);
-    if (corpus_entries_ == 0) return m1;
+    if (!has_corpus()) return m1;
     std::array<int32_t, k_suffix_wide_max_tokens> t2_buf{};
     const SuffixWideMatch m2 =
         lookup_tier2(context, std::span<int32_t>(t2_buf.data(), static_cast<std::size_t>(cap)));

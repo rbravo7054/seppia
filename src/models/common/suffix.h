@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -91,14 +92,17 @@ struct SuffixCorpusHeader {
 
 static_assert(sizeof(SuffixCorpusHeader) == 64);
 
+class SuffixCorpusView;
+
 class SuffixIndex {
   public:
     explicit SuffixIndex(int cap_tokens = k_suffix_hist_cap,
-                         int32_t placeholder_id = k_suffix_placeholder_sentinel);
+                         int32_t placeholder_id = k_suffix_placeholder_sentinel,
+                         std::shared_ptr<const SuffixCorpusView> corpus = {});
 
     void load_corpus(const std::filesystem::path& path);
-    bool has_corpus() const noexcept { return corpus_entries_ > 0; }
-    uint64_t corpus_fingerprint() const noexcept { return corpus_fp_; }
+    bool has_corpus() const noexcept;
+    uint64_t corpus_fingerprint() const noexcept;
 
     void reset() noexcept;
     void append(int start_pos, std::span<const int32_t> tokens);
@@ -138,12 +142,28 @@ class SuffixIndex {
     std::vector<int32_t> ckpt_hist_;
     int ckpt_origin_pos_ = 0;
 
-    os::MappedFile corpus_file_;
-    const int32_t* corpus_tokens_ = nullptr;
-    const uint32_t* corpus_sa_ = nullptr;
-    uint64_t corpus_tokens_n_ = 0;
-    uint64_t corpus_entries_ = 0;
-    uint64_t corpus_fp_ = 0;
+    std::shared_ptr<const SuffixCorpusView> corpus_;
+};
+
+// Immutable mmap-backed corpus storage may be shared by independent per-request
+// SuffixIndex instances. The mutable history and its index remain slot-local.
+class SuffixCorpusView {
+  public:
+    static std::shared_ptr<const SuffixCorpusView> load(const std::filesystem::path& path);
+
+    uint64_t fingerprint() const noexcept { return fingerprint_; }
+    uint64_t entry_count() const noexcept { return entries_; }
+
+  private:
+    friend class SuffixIndex;
+    SuffixCorpusView() = default;
+
+    os::MappedFile file_;
+    const int32_t* tokens_ = nullptr;
+    const uint32_t* sa_ = nullptr;
+    uint64_t tokens_n_ = 0;
+    uint64_t entries_ = 0;
+    uint64_t fingerprint_ = 0;
 };
 
 constexpr int32_t sanitize_token_id(int32_t token_id, int32_t placeholder_id) noexcept {

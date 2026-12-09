@@ -120,12 +120,37 @@ struct LayerWeights {
     nn::Linear mlp_conv_proj{};
     const __nv_bfloat16* attn_conv_base = nullptr;
     const __nv_bfloat16* mlp_conv_base = nullptr;
-    __nv_bfloat16* k_ring = nullptr;
-    __nv_bfloat16* v_ring = nullptr;
+};
+
+struct LayerKvRing {
+    __nv_bfloat16* k = nullptr;
+    __nv_bfloat16* v = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<LayerWeights>);
 static_assert(!std::is_polymorphic_v<LayerWeights>);
+
+struct LoadedWeights {
+    nn::Linear fc{};
+    nn::RmsNorm<__nv_bfloat16> hidden_norm{};
+    nn::RmsNorm<__nv_bfloat16> final_norm{};
+    nn::Linear selector_proj{};
+    weights::Dense pred_codebook{};
+    weights::Dense succ_codebook{};
+    std::vector<LayerWeights> layers;
+};
+
+struct DFlash2Model {
+    std::filesystem::path path;
+    weights::DenseFormat format = weights::DenseFormat::bf16;
+    Config cfg{};
+    draft::SharedWeights target_weights{};
+    bool target_weights_bound = false;
+    cuda::Heap weights_heap;
+    LoadedWeights loaded;
+    bool load_attempted = false;
+    bool initialized = false;
+};
 
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
@@ -242,8 +267,12 @@ class DFlash2 final : public draft::Drafter {
   public:
     DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
             const std::filesystem::path& model_path, const draft::SharedWeights& shared_weights,
-            int max_ctx_tokens, Stream stream);
+            int max_ctx_tokens, Stream stream,
+            std::shared_ptr<DFlash2Model> shared_model = {});
     ~DFlash2() noexcept override;
+
+    std::unique_ptr<draft::Drafter> make_additional_slot(
+        const draft::SharedWeights& shared_weights, Stream stream) const override;
 
     DFlash2(const DFlash2&) = delete;
     DFlash2& operator=(const DFlash2&) = delete;
@@ -256,6 +285,9 @@ class DFlash2 final : public draft::Drafter {
     int max_tokens() const noexcept override { return max_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
+    std::size_t shared_device_bytes() const noexcept override {
+        return shared_model_ ? shared_model_->weights_heap.mapped_bytes() : 0;
+    }
 
     void reset(Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -279,6 +311,7 @@ class DFlash2 final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const Config& config() const noexcept { return cfg_; }
+    std::shared_ptr<DFlash2Model> shared_model() const noexcept { return shared_model_; }
     std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
     std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
     int length() const noexcept { return length_; }
@@ -310,6 +343,9 @@ class DFlash2 final : public draft::Drafter {
     void ensure_graph(Stream stream);
 
     Config cfg_{};
+    draft::Settings settings_{};
+    std::filesystem::path model_path_;
+    int max_ctx_tokens_ = 0;
     gpu::Facts facts_{};
     gpu::Paths paths_{};
     bool use_cuda_graphs_ = true;
@@ -329,18 +365,14 @@ class DFlash2 final : public draft::Drafter {
     uint64_t fingerprint_hash_ = 0;
     Stream last_stream_ = nullptr;
 
+    std::shared_ptr<DFlash2Model> shared_model_;
     cuda::Heap heap_;
     draft::SharedWeights shared_{};
-    nn::Linear fc_{};
-    nn::RmsNorm<__nv_bfloat16> hidden_norm_{};
-    nn::RmsNorm<__nv_bfloat16> final_norm_{};
-    nn::Linear selector_proj_{};
-    weights::Dense pred_codebook_{};
-    weights::Dense succ_codebook_{};
-    std::vector<LayerWeights> layers_;
+    LoadedWeights loaded_;
 
     std::byte* kv_ring_base_ = nullptr;
     std::size_t kv_ring_bytes_ = 0;
+    std::vector<LayerKvRing> kv_rings_;
     std::byte* checkpoint_buf_ = nullptr;
     void* scratch_base_ = nullptr;
     std::size_t scratch_bytes_ = 0;
@@ -392,13 +424,15 @@ std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
                                              const gpu::Facts& facts, bool use_cuda_graphs,
                                              const std::filesystem::path& model_path,
                                              const draft::SharedWeights& shared_weights,
-                                             int max_ctx_tokens, Stream stream);
+                                             int max_ctx_tokens, Stream stream,
+                                             bool share_loaded_weights = false);
 
 std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& settings,
                                                     const gpu::Facts& facts, bool use_cuda_graphs,
                                                     const std::filesystem::path& model_path,
                                                     const draft::SharedWeights& shared_weights,
-                                                    int max_ctx_tokens, Stream stream);
+                                                    int max_ctx_tokens, Stream stream,
+                                                    bool share_loaded_weights = false);
 
 #endif
 

@@ -124,6 +124,7 @@ void test_http_endpoints_and_completions() {
     serve::ServerOptions opts;
     opts.max_queue = 2;
     opts.model_id = "Swift-Inkling-2-Mini";
+    opts.engine_version = "0.6.3";
     serve::Server server(engine, fmt, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     SEPPIA_TEST_CHECK(server.port() > 0);
@@ -154,6 +155,13 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(j.at("status").get<std::string>(), std::string("ok"));
         SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("Swift-Inkling-2-Mini"));
         SEPPIA_TEST_EQ(j.at("max_queue").get<int>(), 2);
+        SEPPIA_TEST_CHECK(j.at("loaded").get<bool>());
+        SEPPIA_TEST_EQ(j.at("version").get<std::string>(), std::string("0.6.3"));
+        SEPPIA_TEST_EQ(j.at("service").get<std::string>(), std::string("seppia"));
+        SEPPIA_TEST_EQ(j.at("max_context").get<int>(), 32768);
+        SEPPIA_TEST_EQ(j.at("configured_slots").get<int>(), 1);
+        SEPPIA_TEST_EQ(j.at("slot_capacity").get<int>(), 1);
+        SEPPIA_TEST_EQ(j.at("busy_slots").get<int>(), 0);
     }
 
     {
@@ -178,6 +186,9 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(j.at("kv").at("max_tokens").get<int>(), 32768);
         SEPPIA_TEST_EQ(j.at("drafter").at("kind").get<std::string>(), std::string("dspark"));
         SEPPIA_TEST_EQ(j.at("queue").at("max_queue").get<int>(), 2);
+        SEPPIA_TEST_EQ(j.at("slots").at("capacity").get<int>(), 1);
+        SEPPIA_TEST_EQ(j.at("slots").at("busy").get<int>(), 0);
+        SEPPIA_TEST_EQ(j.at("slots").at("context_per_slot").get<int>(), 32768);
         SEPPIA_TEST_CHECK(!j.at("has_vision").get<bool>());
         const Json& gpu = j.at("gpu");
         SEPPIA_TEST_CHECK(gpu.contains("util_pct") && (gpu["util_pct"].is_null() || gpu["util_pct"].is_number()));
@@ -215,6 +226,10 @@ void test_http_endpoints_and_completions() {
         const Json sj = Json::parse(st_res->body);
         SEPPIA_TEST_CHECK(sj.at("last_request").at("generated_tokens").get<int>() > 0);
         SEPPIA_TEST_CHECK(sj.at("kv").at("used_tokens").get<int>() > 0);
+        const Json& slot_request = sj.at("slots").at("details").at(0).at("last_request");
+        SEPPIA_TEST_EQ(slot_request.at("id").get<std::string>(), j.at("id").get<std::string>());
+        SEPPIA_TEST_EQ(slot_request.at("generated_tokens").get<int>(),
+                       sj.at("last_request").at("generated_tokens").get<int>());
     }
 
     {

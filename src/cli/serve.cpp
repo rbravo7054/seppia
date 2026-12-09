@@ -161,7 +161,8 @@ int serve(int argc, char** argv) {
     }
 
     try {
-        const Options options = build_engine_options(ap, f.engine);
+        Options options = build_engine_options(ap, f.engine);
+        options.serving_slots = f.serving_slots;
         if (options.model_path.empty()) {
             std::cerr << ap.usage() << "seppia serve: error: MODEL path is required\n";
             return 2;
@@ -176,8 +177,13 @@ int serve(int argc, char** argv) {
             LoadProgressHud loader(!f.no_banner && os::is_tty_stdout(), load_label);
             engine = open_engine(options);
         }
+        if (engine->slot_capacity() != options.serving_slots) {
+            throw std::runtime_error("engine did not allocate the requested serving slots");
+        }
 
         serve::ServerOptions srv_opts;
+        srv_opts.configured_slots = options.serving_slots;
+        srv_opts.engine_version = k_version;
         srv_opts.max_queue = f.max_queue;
         srv_opts.structured_outputs = (so_lower == "on");
         srv_opts.api_key = api_key;

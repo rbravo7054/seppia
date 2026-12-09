@@ -62,6 +62,7 @@ struct DraftView {
     weights::Dense pred_codebook{};
     weights::Dense succ_codebook{};
     std::span<const LayerWeights> layers;
+    std::span<const LayerKvRing> kv_rings;
     DeviceParams* params = nullptr;
     const __nv_bfloat16* embed_stage_dev = nullptr;
 };
@@ -72,6 +73,7 @@ struct CommitView {
     nn::Linear fc{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
     std::span<const LayerWeights> layers;
+    std::span<const LayerKvRing> kv_rings;
 };
 
 nn::Linear make_linear_desc(int rows, int cols, weights::DenseFormat fmt, const gpu::Facts* facts,
@@ -248,7 +250,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     }
                 }
                 if (!c.is_measuring()) {
-                    kernels::block_attention(q.data, k.data, v_blk.data, ly.k_ring, ly.v_ring,
+                    const LayerKvRing& ring = v.kv_rings[static_cast<std::size_t>(l)];
+                    kernels::block_attention(q.data, k.data, v_blk.data, ring.k, ring.v,
                                              attn_out.data, blk, cfg.num_attention_heads,
                                              cfg.num_kv_heads, cfg.head_dim,
                                              &v.params->prefix_len, 0, v.ring_slots, sliding,
@@ -488,7 +491,8 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
         auto kv = c.alloc<__nv_bfloat16>(rows, 2 * kv_dim);
         linear_forward(ly.kv_proj, c, ctx_hidden, kv);
         if (!c.is_measuring()) {
-            kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
+            const LayerKvRing& ring = v.kv_rings[static_cast<std::size_t>(l)];
+            kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ring.k, ring.v,
                                               rows, cfg.num_kv_heads, cfg.head_dim,
                                               cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
                                               start_pos, v.ring_slots, c.stream);
@@ -637,15 +641,75 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
         "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-dir>");
 }
 
+void bind_linear(nn::Linear& linear, const gpu::Facts* facts, const gpu::Paths* paths) noexcept {
+    linear.facts = facts;
+    linear.paths = paths;
+}
+
+void bind_loaded_weights(LoadedWeights& loaded, const gpu::Facts* facts,
+                         const gpu::Paths* paths) noexcept {
+    bind_linear(loaded.fc, facts, paths);
+    bind_linear(loaded.selector_proj, facts, paths);
+    for (LayerWeights& layer : loaded.layers) {
+        bind_linear(layer.qkv_proj, facts, paths);
+        bind_linear(layer.kv_proj, facts, paths);
+        bind_linear(layer.o_proj, facts, paths);
+        bind_linear(layer.mlp.fc1, facts, paths);
+        bind_linear(layer.mlp.up, facts, paths);
+        bind_linear(layer.mlp.fc2, facts, paths);
+        bind_linear(layer.attn_conv_proj, facts, paths);
+        bind_linear(layer.mlp_conv_proj, facts, paths);
+    }
+}
+
+bool same_dense(const weights::Dense& a, const weights::Dense& b) noexcept {
+    return a.data == b.data && a.scales == b.scales && a.zeros == b.zeros &&
+           a.row_map == b.row_map && a.rows == b.rows && a.cols == b.cols &&
+           a.group_elems == b.group_elems && a.format == b.format &&
+           a.exl3_bits == b.exl3_bits && a.exl3_codebook == b.exl3_codebook &&
+           a.exl3_flags == b.exl3_flags && a.strip_map == b.strip_map &&
+           a.map_strips == b.map_strips;
+}
+
+bool same_target_weights(const draft::SharedWeights& a,
+                         const draft::SharedWeights& b) noexcept {
+    return same_dense(a.embed, b.embed) && a.embed_norm_dev == b.embed_norm_dev &&
+           same_dense(a.unembed, b.unembed) && a.valid_vocab_size == b.valid_vocab_size &&
+           a.embed_on_host == b.embed_on_host;
+}
+
 class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
   public:
     HybridDFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                   const std::filesystem::path& model_path,
-                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
+                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream,
+                  std::shared_ptr<DFlash2Model> shared_model = {},
+                  std::shared_ptr<const draft::SuffixCorpusView> shared_corpus = {})
         : SuffixHybridMixin("seppia.draft.hybrid_dflash2.v1", settings, max_ctx_tokens,
-                            draft::k_suffix_placeholder_sentinel, settings, facts, use_cuda_graphs,
-                            model_path, shared_weights, max_ctx_tokens, stream) {
+                            draft::k_suffix_placeholder_sentinel,
+                            SharedSuffixCorpus{shared_corpus}, settings, facts, use_cuda_graphs,
+                            model_path, shared_weights, max_ctx_tokens, stream,
+                            std::move(shared_model)),
+          settings_(settings),
+          facts_(facts),
+          use_cuda_graphs_(use_cuda_graphs),
+          model_path_(model_path),
+          max_ctx_tokens_(max_ctx_tokens),
+          shared_corpus_(std::move(shared_corpus)) {
         placeholder_id_ = inner_.config().mask_token_id;
+    }
+
+    std::unique_ptr<draft::Drafter> make_additional_slot(
+        const draft::SharedWeights& shared_weights, Stream stream) const override {
+        SEPPIA_CHECK(inner_.shared_model() && inner_.shared_model()->initialized,
+                     "dflash2 hybrid: shared loaded-weight owner is required for an additional slot");
+        return std::make_unique<HybridDFlash2>(settings_, facts_, use_cuda_graphs_, model_path_,
+                                               shared_weights, max_ctx_tokens_, stream,
+                                               inner_.shared_model(), shared_corpus_);
+    }
+
+    std::size_t shared_device_bytes() const noexcept override {
+        return inner_.shared_device_bytes();
     }
 
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
@@ -692,6 +756,14 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                               first_verified_pos, temperature, seed, stream);
     }
+
+  private:
+    draft::Settings settings_{};
+    gpu::Facts facts_{};
+    bool use_cuda_graphs_ = true;
+    std::filesystem::path model_path_;
+    int max_ctx_tokens_ = 0;
+    std::shared_ptr<const draft::SuffixCorpusView> shared_corpus_;
 };
 
 }
@@ -780,8 +852,12 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
 
 DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                  const std::filesystem::path& model_path,
-                 const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
-    : facts_(facts),
+                 const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream,
+                 std::shared_ptr<DFlash2Model> shared_model)
+    : settings_(settings),
+      model_path_(model_path),
+      max_ctx_tokens_(max_ctx_tokens),
+      facts_(facts),
       use_cuda_graphs_(use_cuda_graphs),
       weight_format_(settings.weight_format == weights::DenseFormat::int4
                          ? weights::DenseFormat::int4
@@ -796,9 +872,35 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                            ? 0.0f
                            : k_default_step_cost_ratio),
       c0_ratio_(k_default_c0_ratio),
-      last_stream_(stream) {
-    const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
-    cfg_ = load_config(dir);
+      last_stream_(stream),
+      shared_model_(std::move(shared_model)) {
+    const std::filesystem::path dir =
+        (shared_model_ && shared_model_->initialized)
+            ? shared_model_->path
+            : resolve_dflash2_path(settings, model_path);
+    cfg_ = (shared_model_ && shared_model_->initialized) ? shared_model_->cfg : load_config(dir);
+    const bool load_model = !shared_model_ || !shared_model_->initialized;
+    if (shared_model_) {
+        if (load_model) {
+            SEPPIA_CHECK(!shared_model_->load_attempted,
+                         "dflash2: shared model load already failed or is in progress");
+            shared_model_->load_attempted = true;
+            shared_model_->path = dir;
+            shared_model_->format = weight_format_;
+            shared_model_->cfg = cfg_;
+        } else {
+            SEPPIA_CHECK(shared_model_->path == dir && shared_model_->format == weight_format_,
+                         "dflash2: shared model checkpoint or format mismatch");
+            SEPPIA_CHECK(shared_model_->cfg.hidden_size == cfg_.hidden_size &&
+                             shared_model_->cfg.num_layers == cfg_.num_layers &&
+                             shared_model_->cfg.block_size == cfg_.block_size &&
+                             shared_model_->cfg.selector_rank == cfg_.selector_rank &&
+                             shared_model_->cfg.target_layer_ids == cfg_.target_layer_ids,
+                         "dflash2: shared model config mismatch");
+        }
+    }
+    LoadedWeights& model_loaded = shared_model_ ? shared_model_->loaded : loaded_;
+    cuda::Heap& weight_heap = shared_model_ ? shared_model_->weights_heap : heap_;
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
     max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
                       ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
@@ -826,7 +928,16 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                           k_max_top_k));
 
     shared_ = shared_weights;
-
+    if (shared_model_) {
+        if (shared_model_->initialized) {
+            SEPPIA_CHECK(shared_model_->target_weights_bound &&
+                             same_target_weights(shared_model_->target_weights, shared_weights),
+                         "dflash2: shared owner target weights mismatch");
+        } else {
+            shared_model_->target_weights = shared_weights;
+            shared_model_->target_weights_bound = true;
+        }
+    }
 
     std::size_t draft_ws = measure_draft_scratch_bytes(
         cfg_, weight_format_, shared_weights.unembed, valid_vocab_, false, 0);
@@ -859,37 +970,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                        static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(uint16_t);
     kv_ring_bytes_ = static_cast<std::size_t>(cfg_.num_layers) * 2u * layer_kv_bytes;
 
-    safetensors::Bundle bundle(dir);
-    cuda::Uploader uploader;
-
-    if (weight_format_ == weights::DenseFormat::int4) {
-        SEPPIA_CHECK((cfg_.hidden_size % 128) == 0 && (cfg_.q_dim() % 128) == 0 &&
-                         (cfg_.intermediate_size % 128) == 0,
-                     "dflash2: int4 requires hidden, q_dim, and intermediate divisible by 128");
-    }
-    const weights::DenseFormat codebook_fmt =
-        (weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
-            ? weights::DenseFormat::int4
-            : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
-                                                            : weights::DenseFormat::int8);
-
-    std::size_t max_stage_bytes = 0;
-    if (weight_format_ != weights::DenseFormat::bf16) {
-        const std::size_t cb_bytes = static_cast<std::size_t>(cfg_.vocab_size) *
-                                     static_cast<std::size_t>(cfg_.selector_rank) * sizeof(uint16_t);
-        const std::size_t gate_up_bytes = static_cast<std::size_t>(2 * cfg_.intermediate_size) *
-                                          static_cast<std::size_t>(cfg_.hidden_size) *
-                                          sizeof(uint16_t);
-        const std::size_t fc_bytes = static_cast<std::size_t>(cfg_.hidden_size) *
-                                     static_cast<std::size_t>(cfg_.num_taps() * cfg_.hidden_size) *
-                                     sizeof(uint16_t);
-        const std::size_t qkv_bytes =
-            static_cast<std::size_t>(cfg_.q_dim() + 2 * cfg_.kv_dim()) *
-            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(uint16_t);
-        max_stage_bytes = std::max({cb_bytes, gate_up_bytes, fc_bytes, qkv_bytes});
-    }
-    cuda::DeviceBuffer stage(max_stage_bytes);
-
     const int hidden = cfg_.hidden_size;
     const int inter = cfg_.intermediate_size;
     const int q_dim = cfg_.q_dim();
@@ -897,140 +977,197 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     const int tap_cols = cfg_.num_taps() * hidden;
     const int conv_taps = cfg_.conv_kernel_size;
     const int conv_proj_out = cfg_.conv_proj_out();
+    std::unique_ptr<safetensors::Bundle> bundle_owner;
+    std::unique_ptr<cuda::Uploader> uploader_owner;
+    std::unique_ptr<cuda::DeviceBuffer> stage_owner;
+    auto allocate_slot_resources = [&]() {
+        kv_rings_.resize(static_cast<std::size_t>(cfg_.num_layers));
+        kv_ring_base_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
+        checkpoint_buf_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
+        scratch_base_ = heap_.alloc(scratch_bytes_, 256);
+        params_dev_ = static_cast<DeviceParams*>(heap_.alloc(sizeof(DeviceParams), 256));
+        commit_taps_stage_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
+            static_cast<std::size_t>(cfg_.block_size) * static_cast<std::size_t>(tap_cols) *
+                sizeof(__nv_bfloat16),
+            256));
+        embed_on_host_ = shared_weights.embed_on_host;
+        if (embed_on_host_) {
+            SEPPIA_CHECK(shared_weights.embed.format == weights::DenseFormat::bf16,
+                         "dflash2: host embedding requires bf16 format");
+            const std::size_t row_bytes =
+                static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+            embed_stage_dev_ = static_cast<__nv_bfloat16*>(
+                heap_.alloc(static_cast<std::size_t>(cfg_.block_size) * row_bytes, 256));
+            const auto* mask_row = static_cast<const std::byte*>(shared_weights.embed.data) +
+                                   static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
+            for (int b = 0; b < cfg_.block_size; ++b) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    embed_stage_dev_ +
+                        static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg_.hidden_size),
+                    mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
+            }
+        }
+    };
 
-    fc_ = make_linear_desc(hidden, tap_cols, weight_format_, &facts_, &paths_);
-    fc_.w = load_dense_matrix(require_tensor(bundle, "fc.weight"), hidden, tap_cols, weight_format_,
-                              heap_, stage, uploader, stream);
-    hidden_norm_ = {
-        load_bf16_tensor(require_tensor(bundle, "hidden_norm.weight"), {hidden}, heap_, uploader,
-                         stream),
-        cfg_.rms_norm_eps};
-    final_norm_ = {
-        load_bf16_tensor(require_tensor(bundle, "norm.weight"), {hidden}, heap_, uploader, stream),
-        cfg_.rms_norm_eps};
+    if (load_model) {
+        bundle_owner = std::make_unique<safetensors::Bundle>(dir);
+        uploader_owner = std::make_unique<cuda::Uploader>();
+        safetensors::Bundle& bundle = *bundle_owner;
+        cuda::Uploader& uploader = *uploader_owner;
 
-    selector_proj_ = make_linear_desc(cfg_.selector_rank, hidden, weight_format_, &facts_, &paths_);
-    selector_proj_.w = load_dense_matrix(
-        require_tensor(bundle, "candidate_selector.hidden_projection.weight"), cfg_.selector_rank,
-        hidden, weight_format_, heap_, stage, uploader, stream);
-    pred_codebook_ = load_dense_matrix(
-        require_tensor(bundle, "candidate_selector.predecessor_codebook"), cfg_.vocab_size,
-        cfg_.selector_rank, codebook_fmt, heap_, stage, uploader, stream);
-    succ_codebook_ = load_dense_matrix(
-        require_tensor(bundle, "candidate_selector.successor_codebook"), cfg_.vocab_size,
-        cfg_.selector_rank, codebook_fmt, heap_, stage, uploader, stream);
+        if (weight_format_ == weights::DenseFormat::int4) {
+            SEPPIA_CHECK((cfg_.hidden_size % 128) == 0 && (cfg_.q_dim() % 128) == 0 &&
+                             (cfg_.intermediate_size % 128) == 0,
+                         "dflash2: int4 requires hidden, q_dim, and intermediate divisible by 128");
+        }
+        const weights::DenseFormat codebook_fmt =
+            (weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
+                ? weights::DenseFormat::int4
+                : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
+                                                                : weights::DenseFormat::int8);
 
-    layers_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    kv_ring_base_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
-    checkpoint_buf_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
-    scratch_base_ = heap_.alloc(scratch_bytes_, 256);
-    params_dev_ = static_cast<DeviceParams*>(heap_.alloc(sizeof(DeviceParams), 256));
-    commit_taps_stage_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
-        static_cast<std::size_t>(cfg_.block_size) * static_cast<std::size_t>(tap_cols) *
-            sizeof(__nv_bfloat16),
-        256));
-    embed_on_host_ = shared_weights.embed_on_host;
-    if (embed_on_host_) {
-        SEPPIA_CHECK(shared_weights.embed.format == weights::DenseFormat::bf16,
-                     "dflash2: host embedding requires bf16 format");
-        const std::size_t row_bytes =
-            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
-        embed_stage_dev_ = static_cast<__nv_bfloat16*>(
-            heap_.alloc(static_cast<std::size_t>(cfg_.block_size) * row_bytes, 256));
-        const auto* mask_row = static_cast<const std::byte*>(shared_weights.embed.data) +
-                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
-        for (int b = 0; b < cfg_.block_size; ++b) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                embed_stage_dev_ +
-                    static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg_.hidden_size),
-                mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
+        std::size_t max_stage_bytes = 0;
+        if (weight_format_ != weights::DenseFormat::bf16) {
+            const std::size_t cb_bytes = static_cast<std::size_t>(cfg_.vocab_size) *
+                                         static_cast<std::size_t>(cfg_.selector_rank) * sizeof(uint16_t);
+            const std::size_t gate_up_bytes = static_cast<std::size_t>(2 * cfg_.intermediate_size) *
+                                              static_cast<std::size_t>(cfg_.hidden_size) *
+                                              sizeof(uint16_t);
+            const std::size_t fc_bytes = static_cast<std::size_t>(cfg_.hidden_size) *
+                                         static_cast<std::size_t>(cfg_.num_taps() * cfg_.hidden_size) *
+                                         sizeof(uint16_t);
+            const std::size_t qkv_bytes =
+                static_cast<std::size_t>(cfg_.q_dim() + 2 * cfg_.kv_dim()) *
+                static_cast<std::size_t>(cfg_.hidden_size) * sizeof(uint16_t);
+            max_stage_bytes = std::max({cb_bytes, gate_up_bytes, fc_bytes, qkv_bytes});
+        }
+        stage_owner = std::make_unique<cuda::DeviceBuffer>(max_stage_bytes);
+        cuda::DeviceBuffer& stage = *stage_owner;
+
+        model_loaded.fc = make_linear_desc(hidden, tap_cols, weight_format_, &facts_, &paths_);
+        model_loaded.fc.w = load_dense_matrix(require_tensor(bundle, "fc.weight"), hidden,
+                                              tap_cols, weight_format_, weight_heap, stage,
+                                              uploader, stream);
+        model_loaded.hidden_norm = {
+            load_bf16_tensor(require_tensor(bundle, "hidden_norm.weight"), {hidden}, weight_heap,
+                             uploader, stream),
+            cfg_.rms_norm_eps};
+        model_loaded.final_norm = {
+            load_bf16_tensor(require_tensor(bundle, "norm.weight"), {hidden}, weight_heap,
+                             uploader, stream),
+            cfg_.rms_norm_eps};
+
+        model_loaded.selector_proj =
+            make_linear_desc(cfg_.selector_rank, hidden, weight_format_, &facts_, &paths_);
+        model_loaded.selector_proj.w = load_dense_matrix(
+            require_tensor(bundle, "candidate_selector.hidden_projection.weight"), cfg_.selector_rank,
+            hidden, weight_format_, weight_heap, stage, uploader, stream);
+        model_loaded.pred_codebook = load_dense_matrix(
+            require_tensor(bundle, "candidate_selector.predecessor_codebook"), cfg_.vocab_size,
+            cfg_.selector_rank, codebook_fmt, weight_heap, stage, uploader, stream);
+        model_loaded.succ_codebook = load_dense_matrix(
+            require_tensor(bundle, "candidate_selector.successor_codebook"), cfg_.vocab_size,
+            cfg_.selector_rank, codebook_fmt, weight_heap, stage, uploader, stream);
+
+        model_loaded.layers.resize(static_cast<std::size_t>(cfg_.num_layers));
+        allocate_slot_resources();
+
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            LayerWeights& ly = model_loaded.layers[static_cast<std::size_t>(l)];
+            const std::string pfx = "layers." + std::to_string(l) + ".";
+
+            ly.input_norm = {
+                load_bf16_tensor(require_tensor(bundle, pfx + "input_layernorm.weight"), {hidden},
+                                 weight_heap, uploader, stream),
+                cfg_.rms_norm_eps};
+            ly.post_attn_norm = {
+                load_bf16_tensor(require_tensor(bundle, pfx + "post_attention_layernorm.weight"),
+                                 {hidden}, weight_heap, uploader, stream),
+                cfg_.rms_norm_eps};
+            ly.q_norm = {
+                load_bf16_tensor(require_tensor(bundle, pfx + "self_attn.q_norm.weight"),
+                                 {cfg_.head_dim}, weight_heap, uploader, stream),
+                cfg_.rms_norm_eps};
+            ly.k_norm = {
+                load_bf16_tensor(require_tensor(bundle, pfx + "self_attn.k_norm.weight"),
+                                 {cfg_.head_dim}, weight_heap, uploader, stream),
+                cfg_.rms_norm_eps};
+
+            const std::array<safetensors::Entry, 3> qkv_entries = {
+                require_tensor(bundle, pfx + "self_attn.q_proj.weight"),
+                require_tensor(bundle, pfx + "self_attn.k_proj.weight"),
+                require_tensor(bundle, pfx + "self_attn.v_proj.weight"),
+            };
+            const std::array<int, 3> qkv_rows = {q_dim, kv_dim, kv_dim};
+            ly.qkv_proj =
+                make_linear_desc(q_dim + 2 * kv_dim, hidden, weight_format_, &facts_, &paths_);
+            ly.qkv_proj.w =
+                load_stacked_dense(qkv_entries, qkv_rows, hidden, weight_format_, weight_heap,
+                                   stage, uploader, stream);
+
+            ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format_, &facts_, &paths_);
+            ly.kv_proj.w = slice_dense_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
+
+            ly.o_proj = make_linear_desc(hidden, q_dim, weight_format_, &facts_, &paths_);
+            ly.o_proj.w = load_dense_matrix(require_tensor(bundle, pfx + "self_attn.o_proj.weight"),
+                                            hidden, q_dim, weight_format_, weight_heap, stage, uploader,
+                                            stream);
+
+            const std::array<safetensors::Entry, 2> gu_entries = {
+                require_tensor(bundle, pfx + "mlp.gate_proj.weight"),
+                require_tensor(bundle, pfx + "mlp.up_proj.weight"),
+            };
+            const std::array<int, 2> gu_rows = {inter, inter};
+            ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, weight_format_, &facts_, &paths_);
+            ly.mlp.fc1.w = load_stacked_dense(gu_entries, gu_rows, hidden, weight_format_,
+                                              weight_heap, stage, uploader, stream);
+            ly.mlp.fc2 = make_linear_desc(hidden, inter, weight_format_, &facts_, &paths_);
+            ly.mlp.fc2.w = load_dense_matrix(require_tensor(bundle, pfx + "mlp.down_proj.weight"),
+                                             hidden, inter, weight_format_, weight_heap, stage, uploader,
+                                             stream);
+            ly.mlp.act = nn::Activation::swiglu;
+            ly.mlp.chunk_rows = k_ctx_chunk_rows;
+
+            if (conv_taps > 0) {
+                ly.attn_conv_base = load_bf16_tensor(
+                    require_tensor(bundle, pfx + "attention_conv.base_kernel"), {2, conv_taps, hidden},
+                    weight_heap, uploader, stream);
+                ly.attn_conv_proj =
+                    make_linear_desc(conv_proj_out, hidden, weight_format_, &facts_, &paths_);
+                ly.attn_conv_proj.w = load_dense_matrix(
+                    require_tensor(bundle, pfx + "attention_conv.kernel_projection.weight"),
+                    conv_proj_out, hidden, weight_format_, weight_heap, stage, uploader, stream);
+
+                ly.mlp_conv_base =
+                    load_bf16_tensor(require_tensor(bundle, pfx + "mlp_conv.base_kernel"),
+                                     {2, conv_taps, hidden}, weight_heap, uploader, stream);
+                ly.mlp_conv_proj =
+                    make_linear_desc(conv_proj_out, hidden, weight_format_, &facts_, &paths_);
+                ly.mlp_conv_proj.w = load_dense_matrix(
+                    require_tensor(bundle, pfx + "mlp_conv.kernel_projection.weight"), conv_proj_out,
+                    hidden, weight_format_, weight_heap, stage, uploader, stream);
+            }
         }
     }
+    if (shared_model_) {
+        if (load_model) bind_loaded_weights(shared_model_->loaded, nullptr, nullptr);
+        loaded_ = shared_model_->loaded;
+        bind_loaded_weights(loaded_, &facts_, &paths_);
+    }
+    if (!load_model) allocate_slot_resources();
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
-        const std::string pfx = "layers." + std::to_string(l) + ".";
-
-        ly.input_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "input_layernorm.weight"), {hidden},
-                             heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-        ly.post_attn_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "post_attention_layernorm.weight"),
-                             {hidden}, heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-        ly.q_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "self_attn.q_norm.weight"),
-                             {cfg_.head_dim}, heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-        ly.k_norm = {
-            load_bf16_tensor(require_tensor(bundle, pfx + "self_attn.k_norm.weight"),
-                             {cfg_.head_dim}, heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-
-        const std::array<safetensors::Entry, 3> qkv_entries = {
-            require_tensor(bundle, pfx + "self_attn.q_proj.weight"),
-            require_tensor(bundle, pfx + "self_attn.k_proj.weight"),
-            require_tensor(bundle, pfx + "self_attn.v_proj.weight"),
-        };
-        const std::array<int, 3> qkv_rows = {q_dim, kv_dim, kv_dim};
-        ly.qkv_proj =
-            make_linear_desc(q_dim + 2 * kv_dim, hidden, weight_format_, &facts_, &paths_);
-        ly.qkv_proj.w = load_stacked_dense(qkv_entries, qkv_rows, hidden, weight_format_, heap_,
-                                           stage, uploader, stream);
-
-        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format_, &facts_, &paths_);
-        ly.kv_proj.w = slice_dense_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
-
-        ly.o_proj = make_linear_desc(hidden, q_dim, weight_format_, &facts_, &paths_);
-        ly.o_proj.w = load_dense_matrix(require_tensor(bundle, pfx + "self_attn.o_proj.weight"),
-                                        hidden, q_dim, weight_format_, heap_, stage, uploader,
-                                        stream);
-
-        const std::array<safetensors::Entry, 2> gu_entries = {
-            require_tensor(bundle, pfx + "mlp.gate_proj.weight"),
-            require_tensor(bundle, pfx + "mlp.up_proj.weight"),
-        };
-        const std::array<int, 2> gu_rows = {inter, inter};
-        ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, weight_format_, &facts_, &paths_);
-        ly.mlp.fc1.w = load_stacked_dense(gu_entries, gu_rows, hidden, weight_format_, heap_, stage,
-                                          uploader, stream);
-        ly.mlp.fc2 = make_linear_desc(hidden, inter, weight_format_, &facts_, &paths_);
-        ly.mlp.fc2.w = load_dense_matrix(require_tensor(bundle, pfx + "mlp.down_proj.weight"),
-                                         hidden, inter, weight_format_, heap_, stage, uploader,
-                                         stream);
-        ly.mlp.act = nn::Activation::swiglu;
-        ly.mlp.chunk_rows = k_ctx_chunk_rows;
-
-        if (conv_taps > 0) {
-            ly.attn_conv_base = load_bf16_tensor(
-                require_tensor(bundle, pfx + "attention_conv.base_kernel"), {2, conv_taps, hidden},
-                heap_, uploader, stream);
-            ly.attn_conv_proj =
-                make_linear_desc(conv_proj_out, hidden, weight_format_, &facts_, &paths_);
-            ly.attn_conv_proj.w = load_dense_matrix(
-                require_tensor(bundle, pfx + "attention_conv.kernel_projection.weight"),
-                conv_proj_out, hidden, weight_format_, heap_, stage, uploader, stream);
-
-            ly.mlp_conv_base =
-                load_bf16_tensor(require_tensor(bundle, pfx + "mlp_conv.base_kernel"),
-                                 {2, conv_taps, hidden}, heap_, uploader, stream);
-            ly.mlp_conv_proj =
-                make_linear_desc(conv_proj_out, hidden, weight_format_, &facts_, &paths_);
-            ly.mlp_conv_proj.w = load_dense_matrix(
-                require_tensor(bundle, pfx + "mlp_conv.kernel_projection.weight"), conv_proj_out,
-                hidden, weight_format_, heap_, stage, uploader, stream);
-        }
-
         const std::size_t off = static_cast<std::size_t>(l) * 2u * layer_kv_bytes;
-        ly.k_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off);
-        ly.v_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off + layer_kv_bytes);
+        LayerKvRing& ring = kv_rings_[static_cast<std::size_t>(l)];
+        ring.k = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off);
+        ring.v = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off + layer_kv_bytes);
     }
 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     init_shortlist(stream);
     cuda::sync_setup(stream);
+    if (shared_model_) shared_model_->initialized = true;
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.num_layers));
@@ -1074,12 +1211,24 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                   static_cast<double>(draft_ws) / (1024.0 * 1024.0),
                   static_cast<double>(commit_ws) / (1024.0 * 1024.0),
                   static_cast<double>(scratch_bytes_) / (1024.0 * 1024.0),
-                  static_cast<double>(heap_.used_bytes()) / (1024.0 * 1024.0),
+                  static_cast<double>((shared_model_ ? shared_model_->weights_heap.used_bytes() : 0) +
+                                      heap_.used_bytes()) /
+                      (1024.0 * 1024.0),
                   exl3_note.c_str());
     log::info(msg);
 }
 
 DFlash2::~DFlash2() noexcept { cuda::drain_teardown(last_stream_); }
+
+std::unique_ptr<draft::Drafter> DFlash2::make_additional_slot(
+    const draft::SharedWeights& shared_weights, Stream stream) const {
+    SEPPIA_CHECK(shared_model_ && shared_model_->initialized,
+                 "dflash2: shared loaded-weight owner is required for an additional slot");
+    SEPPIA_CHECK(same_target_weights(shared_weights, shared_),
+                 "dflash2: additional slot target weights do not match shared owner");
+    return std::make_unique<DFlash2>(settings_, facts_, use_cuda_graphs_, model_path_,
+                                     shared_weights, max_ctx_tokens_, stream, shared_model_);
+}
 
 draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     draft::Proposal p{};
@@ -1375,11 +1524,12 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.c0_ratio = c0_ratio_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
     dv.lm_head = {shared_.unembed, &facts_, &paths_, k_blas_ws_bytes};
-    dv.final_norm = final_norm_;
-    dv.selector_proj = selector_proj_;
-    dv.pred_codebook = pred_codebook_;
-    dv.succ_codebook = succ_codebook_;
-    dv.layers = layers_;
+    dv.final_norm = loaded_.final_norm;
+    dv.selector_proj = loaded_.selector_proj;
+    dv.pred_codebook = loaded_.pred_codebook;
+    dv.succ_codebook = loaded_.succ_codebook;
+    dv.layers = loaded_.layers;
+    dv.kv_rings = kv_rings_;
     dv.params = params_dev_;
     dv.embed_stage_dev = embed_stage_dev_;
     run_draft_graph(dv, c);
@@ -1394,9 +1544,10 @@ void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, i
     CommitView cv{};
     cv.cfg = &cfg_;
     cv.ring_slots = ring_slots_;
-    cv.fc = fc_;
-    cv.hidden_norm = hidden_norm_;
-    cv.layers = layers_;
+    cv.fc = loaded_.fc;
+    cv.hidden_norm = loaded_.hidden_norm;
+    cv.layers = loaded_.layers;
+    cv.kv_rings = kv_rings_;
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos);
 }
 
@@ -1772,18 +1923,29 @@ std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
                                              const gpu::Facts& facts, bool use_cuda_graphs,
                                              const std::filesystem::path& model_path,
                                              const draft::SharedWeights& shared_weights,
-                                             int max_ctx_tokens, Stream stream) {
+                                             int max_ctx_tokens, Stream stream,
+                                             bool share_loaded_weights) {
+    std::shared_ptr<DFlash2Model> model;
+    if (share_loaded_weights) model = std::make_shared<DFlash2Model>();
     return std::make_unique<DFlash2>(settings, facts, use_cuda_graphs, model_path, shared_weights,
-                                     max_ctx_tokens, stream);
+                                     max_ctx_tokens, stream, std::move(model));
 }
 
 std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& settings,
                                                     const gpu::Facts& facts, bool use_cuda_graphs,
                                                     const std::filesystem::path& model_path,
                                                     const draft::SharedWeights& shared_weights,
-                                                    int max_ctx_tokens, Stream stream) {
+                                                    int max_ctx_tokens, Stream stream,
+                                                    bool share_loaded_weights) {
+    std::shared_ptr<DFlash2Model> model;
+    if (share_loaded_weights) model = std::make_shared<DFlash2Model>();
+    std::shared_ptr<const draft::SuffixCorpusView> corpus;
+    if (share_loaded_weights && settings.suffix_corpus_path.has_value()) {
+        corpus = draft::SuffixCorpusView::load(*settings.suffix_corpus_path);
+    }
     return std::make_unique<HybridDFlash2>(settings, facts, use_cuda_graphs, model_path,
-                                           shared_weights, max_ctx_tokens, stream);
+                                           shared_weights, max_ctx_tokens, stream,
+                                           std::move(model), std::move(corpus));
 }
 
 }

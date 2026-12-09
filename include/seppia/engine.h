@@ -12,11 +12,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,9 +28,11 @@ namespace seppia {
 
 struct CancelToken {
     const std::atomic<bool>* flag = nullptr;
+    const std::atomic<bool>* protocol_stop = nullptr;
 
     bool is_requested() const noexcept {
-        return flag != nullptr && flag->load(std::memory_order_relaxed);
+        return (flag != nullptr && flag->load(std::memory_order_relaxed)) ||
+               (protocol_stop != nullptr && protocol_stop->load(std::memory_order_relaxed));
     }
 };
 
@@ -176,6 +180,16 @@ struct Options {
     draft::Settings drafter{};
     tier::Settings tier{};
     edit::Settings edit{};
+    int serving_slots = 1;
+};
+
+using TokensCallback = std::function<bool(std::span<const int32_t>)>;
+using PrefillCallback = std::function<void(int)>;
+
+struct SlotStep {
+    std::size_t index;
+    std::optional<GenerateStats> terminal;
+    std::exception_ptr error;
 };
 
 class Engine {
@@ -194,6 +208,35 @@ class Engine {
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
         CancelToken cancel = {},
         const std::function<void(int)>& on_prefill = {}) = 0;
+
+    virtual int slot_capacity() const noexcept { return 1; }
+    virtual std::size_t slot_prefix_score(std::size_t, const Prompt&) const noexcept { return 0; }
+
+    // The request and stop spans stay valid through release_slot. The callbacks may be
+    // retained until release. One worker owns all calls for all slots.
+    virtual void begin_slot(std::size_t, const Prompt&, int, const Sampling&,
+                            std::span<const int32_t>, TokensCallback, CancelToken,
+                            PrefillCallback) {
+        throw std::logic_error("engine does not support independently stepped slots");
+    }
+
+    // A terminal result means the request stopped. Resource teardown still belongs to release.
+    virtual std::optional<GenerateStats> step_slot(std::size_t) {
+        throw std::logic_error("engine does not support independently stepped slots");
+    }
+
+    virtual void step_slots(std::span<SlotStep> steps) noexcept {
+        for (SlotStep& step : steps) {
+            try {
+                step.terminal = step_slot(step.index);
+            } catch (...) {
+                step.error = std::current_exception();
+            }
+        }
+    }
+
+    // Safe after a failed begin or step and safe to repeat.
+    virtual void release_slot(std::size_t) noexcept {}
 
     virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
         const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, {});

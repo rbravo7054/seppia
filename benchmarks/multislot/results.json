@@ -1,0 +1,217 @@
+{
+  "status": "measured_on_one_linux_sm86_host",
+  "upstream_base": "d42194aed7479cf794520764b5d1d5e0fd26c704",
+  "validated_source_revision": "591f39f7ae35261c8ad5ff95129d90aa2b86e17c",
+  "validated_binary_sha256": "53217f5fa9400ac88ef3157dd197d53dc995ad4750aee2d9e31ddaae45535ee8",
+  "source_tree_identical_before_release_docs": true,
+  "hardware": {
+    "gpu": "RTX3090FTW3 24GiB",
+    "gpu_power_limit_w": 255,
+    "core_offset_mhz": 50,
+    "reported_memory_offset_mhz": 250,
+    "cpu": "2xXeonPlatinum8160",
+    "host_ram": "384GiB installed",
+    "os": "Ubuntu24.04.5LTS",
+    "numa": "PLE node0; expert host pages interleaved0,1"
+  },
+  "model": "Unsloth Qwen4-35B-A3B UD-Q4_K_XL",
+  "ple": "Q8_0; unchanged existing table",
+  "drafter": "DFlash2",
+  "kv": "FP8",
+  "vision": false,
+  "corpus_enabled_in_production": false,
+  "default_temperature": 0.3,
+  "benchmark_temperature": 0,
+  "benchmark_thinking": false,
+  "natural30k": {
+    "context_per_slot": 350000,
+    "responses": 18,
+    "total_output_tokens": 83646,
+    "all_natural_stop": true,
+    "matched_condition_outputs_equal": true,
+    "performance": {
+      "scope": "One active request in two allocated slots versus matched built one-slot control; two local warm repeats, not statistical significance",
+      "baseline_warm_solo_median_client_tps": 196.86521766470284,
+      "candidate_warm_solo_median_client_tps": 195.90620117984147,
+      "candidate_warm_pair_median_shared_wall_tps": 201.3461703447457,
+      "historical_strata_warm_pair_shared_wall_tps": 191.8604641760749,
+      "single_active_within_five_percent": true,
+      "warm_pair_faster_than_recorded_strata": true,
+      "historical_comparison_limit": "Strata INT8/MTP2/four allocated300K versus SeppiaFP8/DFlash2/two350K; operational comparison, not isolated engine claim",
+      "pass": true
+    },
+    "phases": [
+      {
+        "phase": "solo-cold",
+        "per_request_client_tps": [
+          191.91712168345583
+        ],
+        "ttft_s": [
+          7.07636570930481
+        ],
+        "shared_wall_tps": 141.9297413900264,
+        "two_progress_samples": 0
+      },
+      {
+        "phase": "solo-warm",
+        "per_request_client_tps": [
+          196.0720933936914
+        ],
+        "ttft_s": [
+          0.009016036987304688
+        ],
+        "shared_wall_tps": 195.9822448229507,
+        "two_progress_samples": 0
+      },
+      {
+        "phase": "solo-warm2",
+        "per_request_client_tps": [
+          195.74030896599155
+        ],
+        "ttft_s": [
+          0.006696224212646484
+        ],
+        "shared_wall_tps": 195.67379606326236,
+        "two_progress_samples": 0
+      },
+      {
+        "phase": "pair-cold",
+        "per_request_client_tps": [
+          115.55895730263651,
+          100.32935339048444
+        ],
+        "ttft_s": [
+          11.215548276901245,
+          11.203108549118042
+        ],
+        "shared_wall_tps": 164.4880821261298,
+        "two_progress_samples": 199
+      },
+      {
+        "phase": "pair-warm",
+        "per_request_client_tps": [
+          115.67080243208551,
+          100.42982806912683
+        ],
+        "ttft_s": [
+          0.022191524505615234,
+          0.010498046875
+        ],
+        "shared_wall_tps": 201.41938943780298,
+        "two_progress_samples": 198
+      },
+      {
+        "phase": "pair-warm2",
+        "per_request_client_tps": [
+          115.58030251515414,
+          100.3615788173975
+        ],
+        "ttft_s": [
+          0.019449710845947266,
+          0.007441043853759766
+        ],
+        "shared_wall_tps": 201.27295125168845,
+        "two_progress_samples": 198
+      }
+    ]
+  },
+  "standing16k_at_final150k": {
+    "input_tokens_each": 16384,
+    "output_cap": null,
+    "phases": [
+      {
+        "phase": "solo-cold",
+        "outcome": "valid",
+        "client_post_first_decode_tps": [
+          186.62070925370122
+        ],
+        "client_ttft_s": [
+          3.8739676475524902
+        ],
+        "output_tokens": [
+          367
+        ],
+        "shared_wall_tps": 62.83683579942466,
+        "two_distinct_active_slot_samples": 0
+      },
+      {
+        "phase": "solo-warm",
+        "outcome": "valid",
+        "client_post_first_decode_tps": [
+          232.74616204826236
+        ],
+        "client_ttft_s": [
+          0.05249357223510742
+        ],
+        "output_tokens": [
+          367
+        ],
+        "shared_wall_tps": 225.24752021478938,
+        "two_distinct_active_slot_samples": 0
+      },
+      {
+        "phase": "pair-cold",
+        "outcome": "valid",
+        "client_post_first_decode_tps": [
+          102.8806150952135,
+          106.66974835291873
+        ],
+        "client_ttft_s": [
+          6.114301443099976,
+          6.100234746932983
+        ],
+        "output_tokens": [
+          365,
+          375
+        ],
+        "shared_wall_tps": 76.58625490411768,
+        "two_distinct_active_slot_samples": 73
+      },
+      {
+        "phase": "pair-warm",
+        "outcome": "valid",
+        "client_post_first_decode_tps": [
+          106.90567848597543,
+          110.70346628235471
+        ],
+        "client_ttft_s": [
+          0.05770587921142578,
+          0.018737077713012695
+        ],
+        "output_tokens": [
+          365,
+          375
+        ],
+        "shared_wall_tps": 213.1216763950223,
+        "two_distinct_active_slot_samples": 26
+      }
+    ]
+  },
+  "context_allocation_checks": {
+    "350k": {
+      "slots": 2,
+      "input_tokens_each": 349900,
+      "independent_retrieval_and_reuse": true,
+      "final_expert_cache_positions_per_layer": 148
+    },
+    "200k": {
+      "slots": 2,
+      "input_tokens_each": 199900,
+      "independent_retrieval_and_reuse": true,
+      "final_expert_cache_positions_per_layer": 184
+    },
+    "150k": {
+      "slots": 2,
+      "standing16k_pass": true,
+      "near_full150k_test_performed": false
+    }
+  },
+  "limits": [
+    "Single tested GPU/OS",
+    "Capacities above2 untested",
+    "Windows GPU execution untested",
+    "No packed target batching",
+    "No global quality equivalence or statistical significance claim",
+    "Native corpus tests used separate trace-only builds; minimal production binary is591f39f"
+  ]
+}

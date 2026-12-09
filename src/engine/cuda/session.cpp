@@ -115,27 +115,35 @@ void Session::reset_all() {
     drafter_in_step_ = true;
 }
 
-Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, CancelToken cancel) {
-    const std::span<const int32_t> ids = prompt.ids;
-    SEPPIA_CHECK(!ids.empty(), "Session::prepare_and_prefill: prompt is empty");
+Session::PrefillOutcome Session::reusable_prefix(std::span<const int32_t> ids) const noexcept {
     const std::size_t n = ids.size();
-
     const bool can_extend =
         !tokens_in_state_.empty() && (drafter_ == nullptr || drafter_in_step_) &&
         tokens_in_state_.size() < n &&
         std::equal(tokens_in_state_.begin(), tokens_in_state_.end(), ids.begin());
 
+    if (can_extend) {
+        return {nullptr, static_cast<int>(tokens_in_state_.size()), ReuseMode::extend, false};
+    }
     const bool can_checkpoint =
-        !can_extend && has_checkpoint_ && !checkpoint_ids_.empty() &&
+        has_checkpoint_ && !checkpoint_ids_.empty() &&
         checkpoint_ids_.size() <= n &&
         std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
 
-    const std::size_t live_matched =
-        can_extend ? tokens_in_state_.size() : (can_checkpoint ? checkpoint_ids_.size() : 0);
+    if (can_checkpoint) {
+        return {nullptr, static_cast<int>(checkpoint_ids_.size()), ReuseMode::checkpoint, false};
+    }
+    return {};
+}
+
+Session::PrefillOutcome Session::prepare_prompt(std::span<const int32_t> ids) {
+    SEPPIA_CHECK(!ids.empty(), "Session::prepare_and_prefill: prompt is empty");
+    const std::size_t n = ids.size();
+    const auto live = reusable_prefix(ids);
 
     std::optional<tier::PrefixMatch> parked_match;
     if (store_ != nullptr) {
-        const int min_tokens = std::max(min_park_tokens_, static_cast<int>(live_matched) + 1);
+        const int min_tokens = std::max(min_park_tokens_, live.reused_tokens + 1);
         parked_match = store_->find_prefix(ids, min_tokens);
     }
 
@@ -219,15 +227,15 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
             start = 0;
             reuse = ReuseMode::none;
         }
-    } else if (can_extend) {
-        start = static_cast<int>(tokens_in_state_.size());
+    } else if (live.reuse == ReuseMode::extend) {
+        start = live.reused_tokens;
         reuse = ReuseMode::extend;
-    } else if (can_checkpoint) {
+    } else if (live.reuse == ReuseMode::checkpoint) {
         runtime_.restore_device_checkpoint();
         if (drafter_ != nullptr) drafter_->restore_checkpoint(runtime_.stream());
         tokens_in_state_ = checkpoint_ids_;
         drafter_in_step_ = true;
-        start = static_cast<int>(checkpoint_ids_.size());
+        start = live.reused_tokens;
         last_logits_dev = runtime_.checkpoint_logits_dev();
         reuse = ReuseMode::checkpoint;
     } else {
@@ -237,29 +245,66 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         reuse = ReuseMode::none;
     }
 
-    if (static_cast<std::size_t>(start) < n) {
-        const models::PrefillRequest req{
-            .tokens = ids.subspan(static_cast<std::size_t>(start)),
-            .images = prompt.images,
-            .start_pos = start,
-            .record_taps = drafter_ != nullptr && drafter_->has_taps(),
-            .cancel = cancel,
-        };
-        const models::PrefillResult pre = runtime_.prefill(req, drafter_);
-        if (pre.cancelled) {
-            return PrefillOutcome{nullptr, start, reuse, true};
-        }
-        last_logits_dev = pre.last_logits_dev;
-        tokens_in_state_.assign(ids.begin(), ids.end());
-        drafter_in_step_ = true;
-
-        runtime_.save_device_checkpoint();
-        if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
-        checkpoint_ids_ = tokens_in_state_;
-        has_checkpoint_ = true;
-    }
-
     return PrefillOutcome{last_logits_dev, start, reuse, false};
+}
+
+models::PrefillRequest Session::prefill_request(const Prompt& prompt, int start, CancelToken cancel) {
+    return {
+        .tokens = std::span<const int32_t>(prompt.ids).subspan(static_cast<std::size_t>(start)),
+        .images = prompt.images,
+        .start_pos = start,
+        .record_taps = drafter_ != nullptr && drafter_->has_taps(),
+        .cancel = cancel,
+    };
+}
+
+Session::PrefillOutcome Session::finish_prefill(std::span<const int32_t> ids, PrefillOutcome outcome,
+                                                const models::PrefillResult& result) {
+    outcome.cancelled = result.cancelled;
+    outcome.last_logits_dev = result.cancelled ? nullptr : result.last_logits_dev;
+    if (result.cancelled) return outcome;
+    tokens_in_state_.assign(ids.begin(), ids.end());
+    drafter_in_step_ = true;
+    runtime_.save_device_checkpoint();
+    if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
+    checkpoint_ids_ = tokens_in_state_;
+    has_checkpoint_ = true;
+    return outcome;
+}
+
+Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, CancelToken cancel) {
+    const PrefillOutcome outcome = prepare_prompt(prompt.ids);
+    if (static_cast<std::size_t>(outcome.reused_tokens) == prompt.ids.size()) return outcome;
+    const auto req = prefill_request(prompt, outcome.reused_tokens, cancel);
+    return finish_prefill(prompt.ids, outcome, runtime_.prefill(req, drafter_));
+}
+
+Session::PendingPrefill Session::begin_prefill(const Prompt& prompt, CancelToken cancel) {
+    // Tier and live signatures contain token IDs rather than the image bytes.
+    // Never restore a multimodal slot prefix based only on repeated placeholder IDs.
+    PendingPrefill pending{.ids = prompt.ids};
+    if (prompt.images.empty()) {
+        pending.outcome = prepare_prompt(prompt.ids);
+    } else {
+        park_checkpoint();
+        reset_all();
+    }
+    if (static_cast<std::size_t>(pending.outcome.reused_tokens) < pending.ids.size()) {
+        const auto req = prefill_request(prompt, pending.outcome.reused_tokens, cancel);
+        pending.cursor = runtime_.start_bounded_prefill(req, drafter_);
+        SEPPIA_CHECK(pending.cursor != nullptr, "Session: runtime lacks bounded prefill");
+    }
+    return pending;
+}
+
+std::optional<Session::PrefillOutcome> Session::step_prefill(PendingPrefill& pending) {
+    if (pending.cursor != nullptr) {
+        const auto result = pending.cursor->step();
+        if (!result.has_value()) return std::nullopt;
+        pending.outcome = finish_prefill(pending.ids, pending.outcome, *result);
+        pending.cursor.reset();
+    }
+    return pending.outcome;
 }
 
 void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced) {

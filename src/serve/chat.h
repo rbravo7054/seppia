@@ -26,6 +26,8 @@ struct ServerOptions {
     bool structured_outputs = true;
     std::string api_key;
     std::string cors_origin = "*";
+    int configured_slots = 1;
+    std::string engine_version;
 };
 
 class ChatService {
@@ -63,6 +65,8 @@ class ChatService {
     const ImageOptions image_options_;
     const bool structured_outputs_;
     const int64_t created_;
+    const int configured_slots_;
+    const std::string engine_version_;
     text::GrammarEngine grammar_;
     Scheduler scheduler_;
 };

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -436,15 +437,27 @@ class SuffixHybridMixin : public Base {
     }
 
   protected:
+    struct SharedSuffixCorpus {
+        std::shared_ptr<const draft::SuffixCorpusView> view;
+    };
+
     template <class... Args>
     SuffixHybridMixin(std::string_view fp_tag, const draft::Settings& settings, int max_ctx_tokens,
                       int32_t placeholder_id, Args&&... inner_args)
+        : SuffixHybridMixin(fp_tag, settings, max_ctx_tokens, placeholder_id, SharedSuffixCorpus{},
+                            std::forward<Args>(inner_args)...) {}
+
+    template <class... Args>
+    SuffixHybridMixin(std::string_view fp_tag, const draft::Settings& settings, int max_ctx_tokens,
+                      int32_t placeholder_id, SharedSuffixCorpus shared_corpus,
+                      Args&&... inner_args)
         : inner_(std::forward<Args>(inner_args)...),
-          suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id),
+          suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id,
+                  shared_corpus.view),
           placeholder_id_(placeholder_id),
           wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
                                                   settings.max_tokens)) {
-        if (settings.suffix_corpus_path.has_value()) {
+        if (!shared_corpus.view && settings.suffix_corpus_path.has_value()) {
             suffix_.load_corpus(*settings.suffix_corpus_path);
         }
         uint64_t fp = math::fnv1a64(fp_tag);

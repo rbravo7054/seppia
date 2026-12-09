@@ -144,6 +144,30 @@ void test_tier2_mmap_and_validation() {
     draft::SuffixIndex::build_corpus_file(bin_path, corpus);
 
     {
+        auto shared_view = draft::SuffixCorpusView::load(bin_path);
+        draft::SuffixIndex first(draft::k_suffix_hist_cap,
+                                 draft::k_suffix_placeholder_sentinel, shared_view);
+        draft::SuffixIndex second(draft::k_suffix_hist_cap,
+                                  draft::k_suffix_placeholder_sentinel, shared_view);
+        SEPPIA_TEST_EQ(shared_view.use_count(), long{3});
+        SEPPIA_TEST_CHECK(first.has_corpus());
+        SEPPIA_TEST_EQ(first.corpus_fingerprint(), second.corpus_fingerprint());
+
+        first.append(0, std::vector<int32_t>{1, 2, 3});
+        second.append(100, std::vector<int32_t>{4, 5});
+        SEPPIA_TEST_EQ(first.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(second.size(), std::size_t{2});
+        first.reset();
+        SEPPIA_TEST_EQ(first.size(), std::size_t{0});
+        SEPPIA_TEST_EQ(second.size(), std::size_t{2});
+
+        shared_view.reset();
+        const std::vector<int32_t> shared_query = {11, 12, 13, 14, 15, 16, 17, 18};
+        SEPPIA_TEST_CHECK(first.lookup(shared_query).from_corpus);
+        SEPPIA_TEST_CHECK(second.lookup(shared_query).from_corpus);
+    }
+
+    {
         draft::SuffixIndex idx;
         idx.load_corpus(bin_path);
         SEPPIA_TEST_CHECK(idx.has_corpus());

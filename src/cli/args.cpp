@@ -678,7 +678,8 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.option("--api-key", "KEY", "require this key on every /v1/* route (default: no auth)", &f.api_key);
     ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
               &f.api_key_file);
-    ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)",
+    ap.option("--slots", "N", "independent serving slots (default: 1)", &f.serving_slots);
+    ap.advanced_option("--max-queue", "N", "waiting requests allowed beyond serving slots (default: 4)",
                        &f.max_queue);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
@@ -715,6 +716,7 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
         throw std::invalid_argument("invalid image limits");
     }
     if (f.max_model_len < 0) throw std::invalid_argument("--max-model-len must be >= 0");
+    if (f.serving_slots < 1) throw std::invalid_argument("--slots must be >= 1");
     if (f.cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
         throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
     }

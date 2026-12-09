@@ -94,6 +94,19 @@ struct SpecStats {
     FinishReason finish = FinishReason::stop;
 };
 
+class PrefillCursor {
+  public:
+    virtual ~PrefillCursor() = default;
+    virtual std::optional<PrefillResult> step() = 0;
+};
+
+class DecodeCursor {
+  public:
+    virtual ~DecodeCursor() = default;
+    virtual std::optional<SpecStats> step(const TokensCallback& on_tokens, CancelToken cancel) = 0;
+    virtual bool advances_drafter() const noexcept = 0;
+};
+
 class ModelRuntime {
   public:
     virtual ~ModelRuntime() = default;
@@ -124,6 +137,18 @@ class ModelRuntime {
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
     virtual void finalize_ctx_and_graphs(int fitted_ctx_tokens) = 0;
     virtual void reset_state() = 0;
+
+    // The caller retains request data and permits only one cursor per runtime. Calls sharing
+    // a compute stream are serialized. A null cursor denotes an unsupported bounded path.
+    virtual std::unique_ptr<ModelRuntime> clone_execution_slot() const { return nullptr; }
+    virtual std::size_t unmapped_context_bytes() const noexcept { return 0; }
+    virtual std::size_t reclaimable_cache_bytes() const noexcept { return 0; }
+    virtual void reserve_slot_memory(std::size_t) {}
+    virtual std::unique_ptr<PrefillCursor> start_bounded_prefill(
+        const PrefillRequest&, draft::Drafter*) { return nullptr; }
+    virtual std::unique_ptr<DecodeCursor> start_bounded_decode(
+        const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter*,
+        std::span<const int32_t>) { return nullptr; }
 
     virtual void set_inputs(std::span<const int32_t> tokens, int position) = 0;
     virtual const float* run_step(int m) = 0;

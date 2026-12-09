@@ -159,6 +159,7 @@ struct ServeFlags {
     std::string cors_origin = "*";
     int port = 8003;
     int max_queue = 4;
+    int serving_slots = 1;
     int max_model_len = 0;
     int image_max_tokens = 4096;
     int max_images = 16;

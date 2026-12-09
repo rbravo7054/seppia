@@ -139,7 +139,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
             if (x.parser.finished()) continue;
             if (!x.first_token_at.has_value()) x.first_token_at = Clock::now();
             x.parser.feed(tok, deltas);
-            if (x.parser.finished()) x.job->cancel();
+            if (x.parser.finished()) x.job->stop_after_delivery();
         }
         if (batch.failure.has_value()) x.failure = std::move(batch.failure);
         if (x.parser.finished() || batch.end) x.parser.finish(deltas);
@@ -196,6 +196,8 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
       }()),
       structured_outputs_(options.structured_outputs),
       created_(static_cast<int64_t>(std::time(nullptr))),
+      configured_slots_(options.configured_slots),
+      engine_version_(std::move(options.engine_version)),
       grammar_(fmt),
       scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
 
@@ -215,10 +217,17 @@ Json ChatService::model_card() const {
 }
 
 Json ChatService::health_json() const {
-    const SchedulerStats st = scheduler_.stats();
+    const SchedulerStats st = scheduler_.stats(false);
     return Json{
         {"status", "ok"},
+        {"loaded", true},
+        {"service", "seppia"},
+        {"version", engine_version_.empty() ? Json() : Json(engine_version_)},
         {"model", model_id_},
+        {"max_context", max_model_len_},
+        {"configured_slots", configured_slots_},
+        {"slot_capacity", st.slot_capacity},
+        {"busy_slots", st.busy_slots},
         {"waiting", st.waiting},
         {"running", st.running},
         {"max_queue", st.max_queue},
@@ -229,7 +238,7 @@ Json ChatService::live_stats_json() const {
     LiveStats live = engine_.live_stats();
     if (!model_id_.empty()) live.model_id = model_id_;
     if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = max_model_len_;
-    return stats_json(live, scheduler_.stats());
+    return stats_json(live, scheduler_.stats(), configured_slots_, max_model_len_);
 }
 
 void ChatService::handle_completions(const httplib::Request& req, httplib::Response& res) {

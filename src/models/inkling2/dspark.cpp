@@ -1262,14 +1262,21 @@ namespace {
 
 class SuffixDrafter final : public Drafter {
   public:
-    SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream)
+    SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream,
+                  bool enable_slot_clone = false,
+                  std::shared_ptr<const SuffixCorpusView> shared_corpus = {})
         : max_tokens_(std::clamp(settings.max_tokens, 1, kd::k_gamma)),
           wide_max_tokens_(wide_max_tokens(settings.max_tokens_explicit, settings.max_tokens)),
-          suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap), models::inkling2::k_image_placeholder_token_id),
+          settings_(settings),
+          max_ctx_tokens_(max_ctx_tokens),
+          enable_slot_clone_(enable_slot_clone),
+          shared_corpus_(std::move(shared_corpus)),
+          suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap),
+                  models::inkling2::k_image_placeholder_token_id, shared_corpus_),
           buf_dev_(static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t)),
           upload_done_(cuda::Event::create(cudaEventDisableTiming)),
           last_stream_(stream) {
-        if (settings.suffix_corpus_path.has_value()) {
+        if (!shared_corpus_ && settings.suffix_corpus_path.has_value()) {
             suffix_.load_corpus(*settings.suffix_corpus_path);
         }
         const std::size_t stage_bytes = static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t);
@@ -1298,6 +1305,14 @@ class SuffixDrafter final : public Drafter {
     int max_tokens() const noexcept override { return max_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     Proposal proposal_buffers() const noexcept override { return make_proposal(-1); }
+
+    std::unique_ptr<Drafter> make_additional_slot(const SharedWeights&,
+                                                  Stream stream) const override {
+        SEPPIA_CHECK(enable_slot_clone_,
+                     "draft::suffix: additional slot cloning was not enabled at startup");
+        return std::make_unique<SuffixDrafter>(settings_, max_ctx_tokens_, stream, true,
+                                               shared_corpus_);
+    }
 
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
@@ -1426,6 +1441,10 @@ class SuffixDrafter final : public Drafter {
     int max_tokens_ = kd::k_gamma;
     int wide_max_tokens_ = k_suffix_wide_max_tokens;
     uint64_t fingerprint_hash_ = 0;
+    Settings settings_{};
+    int max_ctx_tokens_ = 0;
+    bool enable_slot_clone_ = false;
+    std::shared_ptr<const SuffixCorpusView> shared_corpus_;
     SuffixIndex suffix_;
     SuffixAimd aimd_{};
     cuda::DeviceBuffer buf_dev_;
@@ -1542,11 +1561,13 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
 std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Facts& facts,
                               bool use_cuda_graphs, const std::filesystem::path& model_path,
                               const SharedWeights* shared_weights, int max_ctx_tokens,
-                              Stream stream) {
+                              Stream stream, bool share_loaded_weights) {
     switch (kind) {
         case Kind::none:
             return nullptr;
         case Kind::dspark:
+            SEPPIA_CHECK(!share_loaded_weights,
+                         "draft::make: DSpark multi-slot model sharing is not implemented");
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: DSpark requires shared target weights");
             return std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
@@ -1555,19 +1576,31 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: DFlash2 requires shared target weights");
             return dflash2::make_dflash2(settings, facts, use_cuda_graphs, model_path,
-                                         *shared_weights, max_ctx_tokens, stream);
+                                         *shared_weights, max_ctx_tokens, stream,
+                                         share_loaded_weights);
         case Kind::mtp:
+            SEPPIA_CHECK(!share_loaded_weights,
+                         "draft::make: native MTP multi-slot model sharing is not implemented");
             throw std::invalid_argument("draft::make: mtp requires a model with native MTP weights");
         case Kind::suffix:
-            return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream);
+            if (share_loaded_weights && settings.suffix_corpus_path.has_value()) {
+                auto corpus = SuffixCorpusView::load(*settings.suffix_corpus_path);
+                return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream, true,
+                                                       std::move(corpus));
+            }
+            return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream,
+                                                   share_loaded_weights);
         case Kind::hybrid:
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: hybrid requires shared target weights");
             if (settings.weights_path.has_value() &&
                 dflash2::is_dflash2_checkpoint(*settings.weights_path)) {
                 return dflash2::make_hybrid_dflash2(settings, facts, use_cuda_graphs, model_path,
-                                                    *shared_weights, max_ctx_tokens, stream);
+                                                    *shared_weights, max_ctx_tokens, stream,
+                                                    share_loaded_weights);
             }
+            SEPPIA_CHECK(!share_loaded_weights,
+                         "draft::make: DSpark hybrid multi-slot model sharing is not implemented");
             return std::make_unique<HybridDrafter>(settings, facts, use_cuda_graphs, model_path,
                                                    *shared_weights, max_ctx_tokens, stream);
     }

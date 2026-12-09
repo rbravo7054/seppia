@@ -94,6 +94,11 @@ class LiveEngine final : public Engine {
 
         const gpu::Facts facts = gpu::read(device_index_);
         const ResolvedOptions resolved = resolve_options(options, facts, free_vram_bytes());
+        if (options.serving_slots < 1) throw std::invalid_argument("--slots must be positive");
+        const bool multislot = options.serving_slots > 1;
+        if (multislot && resolved.profile.ctx.mode != gpu::CtxMode::fixed) {
+            throw std::invalid_argument("--slots requires an explicit fixed context");
+        }
 
 #ifdef NDEBUG
         (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
@@ -106,6 +111,9 @@ class LiveEngine final : public Engine {
             resolved, facts, resolved.options.use_pruned_unembed,
             resolved.profile.drafter != draft::Kind::none);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
+        if (multislot && runtime_->family_name() != "qwen4") {
+            throw std::invalid_argument("--slots currently requires a Qwen4 model");
+        }
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         draft::Settings draft_settings = resolved.options.drafter;
@@ -161,9 +169,16 @@ class LiveEngine final : public Engine {
             has_native_mtp &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
              (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
+        if (multislot && drafter_kind != draft::Kind::none &&
+            drafter_kind != draft::Kind::suffix && drafter_kind != draft::Kind::dflash2 &&
+            !(drafter_kind == draft::Kind::hybrid && has_dflash2_path)) {
+            throw std::invalid_argument("--slots supports Qwen4 with none, suffix, DFlash2, "
+                                        "or DFlash2 hybrid drafting");
+        }
         const int draft_ctx =
             fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config(),
                              runtime_->kv_format());
+        const std::size_t before_slot = multislot ? free_vram_bytes() : 0;
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");
@@ -173,7 +188,7 @@ class LiveEngine final : public Engine {
         } else {
             drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
-                                   &shared_weights, draft_ctx, runtime_->stream());
+                                   &shared_weights, draft_ctx, runtime_->stream(), multislot);
         }
         runtime_->bind_drafter(drafter_.get());
 
@@ -217,6 +232,14 @@ class LiveEngine final : public Engine {
         store_ = tier::make(resolved.options.tier, fp, full_snapshot_bytes);
         session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),
                                              resolved.options.tier.min_park_tokens);
+        if (multislot) {
+            const std::size_t after_slot = free_vram_bytes();
+            const std::size_t used = before_slot > after_slot ? before_slot - after_slot : 0;
+            const std::size_t draft_shared = drafter_ ? drafter_->shared_device_bytes() : 0;
+            const std::size_t private_bytes = used > draft_shared ? used - draft_shared : 0;
+            allocate_slots(options.serving_slots, fitted_ctx, private_bytes,
+                           resolved.options.tier.min_park_tokens);
+        }
 
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -262,6 +285,12 @@ class LiveEngine final : public Engine {
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
+    int slot_capacity() const noexcept override { return 1 + static_cast<int>(extra_slots_.size()); }
+    std::size_t slot_prefix_score(std::size_t index, const Prompt& prompt) const noexcept override {
+        if (!prompt.images.empty()) return 0;
+        const Session& session = index == 0 ? *session_ : *extra_slots_[index - 1].session;
+        return static_cast<std::size_t>(session.reusable_prefix(prompt.ids).reused_tokens);
+    }
 
     LiveStats live_stats() const override {
         LiveStats out;
@@ -392,6 +421,115 @@ class LiveEngine final : public Engine {
         }
     }
 
+    void begin_slot(std::size_t index, const Prompt& prompt, int max_new_tokens,
+                    const Sampling& sampling, std::span<const int32_t> stop_ids,
+                    TokensCallback on_tokens, CancelToken cancel, PrefillCallback on_prefill) override {
+        auto& active = requests_.at(index);
+        if (active) throw std::logic_error("LiveEngine: execution slot is already reserved");
+        const SlotView slot = execution_slot(index);
+        if (prompt.ids.empty() || prompt.ids.size() >= static_cast<std::size_t>(slot.runtime.max_ctx_tokens())) {
+            throw std::invalid_argument("LiveEngine: prompt does not fit the execution slot context");
+        }
+        if (max_new_tokens < 0) throw std::invalid_argument("LiveEngine: max_new_tokens must be non-negative");
+        validate_prompt_images(prompt, slot.runtime.has_vision(), slot.runtime.vision_tile_px());
+        CUDA_CHECK(cudaSetDevice(device_index_));
+
+        auto request = std::make_unique<ActiveRequest>();
+        request->prompt = prompt;
+        request->sampling = sampling;
+        request->stop_ids = stop_ids;
+        request->cancel = cancel;
+        request->on_tokens = std::move(on_tokens);
+        request->on_prefill = std::move(on_prefill);
+        request->started = std::chrono::steady_clock::now();
+        request->stats.prompt_tokens = static_cast<int>(prompt.ids.size());
+        int requested = max_new_tokens;
+        if (!sampling.forced.empty()) {
+            requested = static_cast<int>(std::min(static_cast<std::size_t>(requested), sampling.forced.size()));
+        }
+        const auto widths = slot.runtime.verify_widths();
+        const int verify = slot.drafter != nullptr && !widths.empty()
+                               ? *std::max_element(widths.begin(), widths.end()) : 0;
+        const int remaining = slot.runtime.max_ctx_tokens() - request->stats.prompt_tokens;
+        request->use_spec = slot.drafter != nullptr && verify < remaining;
+        const int available = remaining - (request->use_spec ? verify : 0);
+        request->hit_ctx_cap = requested > available;
+        request->budget = std::min(requested, available);
+        active = std::move(request);
+    }
+
+    std::optional<GenerateStats> step_slot(std::size_t index) override {
+        auto& active = requests_.at(index);
+        if (!active || active->completed) throw std::logic_error("LiveEngine: no active execution slot");
+        auto& request = *active;
+        const SlotView slot = execution_slot(index);
+
+        if (!request.decode) {
+            if (!request.prefill) {
+                if (request.cancel.is_requested()) {
+                    return finish_slot(request, FinishReason::cancelled, false);
+                }
+                request.state_touched = true;
+                request.prefill.emplace(slot.session.begin_prefill(request.prompt, request.cancel));
+            }
+            const auto prefilled = slot.session.step_prefill(*request.prefill);
+            if (!prefilled) return std::nullopt;
+            request.prefill.reset();
+            request.stats.reuse = prefilled->reuse;
+            request.stats.reused_tokens = prefilled->reused_tokens;
+            if (request.on_prefill) request.on_prefill(prefilled->cancelled ? 0 : prefilled->reused_tokens);
+            if (prefilled->cancelled || request.cancel.is_requested()) {
+                return finish_slot(request, FinishReason::cancelled, false);
+            }
+            if (request.budget == 0) {
+                cuda::sync_download(slot.runtime.stream());
+                const auto finish = request.hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
+                return finish_slot(request, finish, true);
+            }
+            request.generated.reserve(static_cast<std::size_t>(request.budget));
+            request.decode = slot.runtime.start_bounded_decode(
+                prefilled->last_logits_dev, request.stats.prompt_tokens, request.budget,
+                request.sampling, request.stop_ids, request.use_spec ? slot.drafter : nullptr,
+                request.prompt.ids);
+            if (!request.decode) throw std::logic_error("LiveEngine: runtime lacks bounded decode");
+            return std::nullopt;
+        }
+
+        const auto emit = [&](std::span<const int32_t> chunk) {
+            if (request.generated.empty() && !chunk.empty()) {
+                request.first_token = std::chrono::steady_clock::now();
+                request.stats.ttft_s = std::chrono::duration<double>(request.first_token - request.started).count();
+                request.stats.prefill_s = request.stats.ttft_s;
+            }
+            request.generated.insert(request.generated.end(), chunk.begin(), chunk.end());
+            return !request.on_tokens || request.on_tokens(chunk);
+        };
+        const auto decoded = request.decode->step(emit, request.cancel);
+        if (!decoded) return std::nullopt;
+        cuda::sync_download(slot.runtime.stream());
+        if (decoded->generated_tokens > 1) request.stats.decode_s = seconds_since(request.first_token);
+        request.stats.generated_tokens = decoded->generated_tokens;
+        request.stats.spec_rounds = decoded->rounds;
+        request.stats.spec_accepted_tokens = decoded->accepted_tokens;
+        // A terminal decode step has committed its materialized prefix, including when a
+        // protocol parser stops delivery. The last emitted token is still only an anchor.
+        const std::size_t count = request.generated.empty() ? 0 : request.generated.size() - 1;
+        const bool synced = slot.drafter == nullptr || request.decode->advances_drafter() || count == 0;
+        slot.session.note_decoded(std::span<const int32_t>(request.generated.data(), count), synced);
+        const auto finish = request.hit_ctx_cap && decoded->finish == FinishReason::length
+                                ? FinishReason::ctx_limit : decoded->finish;
+        return finish_slot(request, finish, true);
+    }
+
+    void release_slot(std::size_t index) noexcept override {
+        if (index >= requests_.size() || !requests_[index]) return;
+        auto& request = requests_[index];
+        if (request->state_touched && !request->keep_state) {
+            execution_slot(index).session.forget_state();
+        }
+        request.reset();
+    }
+
     WarmStats warm_prefix(std::span<const int32_t> prefix) override {
         if (prefix.empty()) throw std::invalid_argument("LiveEngine::warm_prefix: prefix is empty");
         if (static_cast<int>(prefix.size()) >= runtime_->max_ctx_tokens()) {
@@ -425,6 +563,89 @@ class LiveEngine final : public Engine {
     }
 
   private:
+    struct ExtraSlot {
+        std::unique_ptr<models::ModelRuntime> runtime;
+        std::unique_ptr<draft::Drafter> drafter;
+        std::unique_ptr<Session> session;
+    };
+
+    struct SlotView {
+        models::ModelRuntime& runtime;
+        draft::Drafter* drafter;
+        Session& session;
+    };
+
+    struct ActiveRequest {
+        Prompt prompt{};
+        Sampling sampling{};
+        std::span<const int32_t> stop_ids;
+        CancelToken cancel;
+        TokensCallback on_tokens;
+        PrefillCallback on_prefill;
+        std::optional<Session::PendingPrefill> prefill;
+        std::unique_ptr<models::DecodeCursor> decode;
+        std::vector<int32_t> generated;
+        std::chrono::steady_clock::time_point started;
+        std::chrono::steady_clock::time_point first_token;
+        GenerateStats stats;
+        int budget = 0;
+        bool use_spec = false;
+        bool hit_ctx_cap = false;
+        bool state_touched = false;
+        bool completed = false;
+        bool keep_state = false;
+    };
+
+    SlotView execution_slot(std::size_t index) noexcept {
+        if (index == 0) return {*runtime_, drafter_.get(), *session_};
+        ExtraSlot& slot = extra_slots_[index - 1];
+        return {*slot.runtime, slot.drafter.get(), *slot.session};
+    }
+
+    void allocate_slots(int count, int ctx, std::size_t first_slot_bytes, int min_park_tokens) {
+        for (int i = 1; i < count; ++i) {
+            runtime_->reserve_slot_memory(first_slot_bytes + k_auto_fit_margin_bytes);
+            ExtraSlot slot;
+            slot.runtime = runtime_->clone_execution_slot();
+            if (!slot.runtime) throw std::logic_error("runtime cannot clone private execution state");
+            if (drafter_) {
+                slot.drafter = drafter_->make_additional_slot(slot.runtime->shared_drafter_weights(),
+                                                            slot.runtime->stream());
+                if (!slot.drafter) throw std::logic_error("drafter cannot clone private execution state");
+            }
+            slot.runtime->bind_drafter(slot.drafter.get());
+            slot.runtime->finalize_ctx_and_graphs(ctx);
+            slot.session = std::make_unique<Session>(*slot.runtime, slot.drafter.get(), store_.get(),
+                                                     min_park_tokens);
+            extra_slots_.push_back(std::move(slot));
+        }
+        std::size_t remaining = runtime_->unmapped_context_bytes();
+        for (const auto& slot : extra_slots_) remaining += slot.runtime->unmapped_context_bytes();
+        const std::size_t free = free_vram_bytes();
+        const std::size_t reclaimable = runtime_->reclaimable_cache_bytes();
+        if (remaining + k_auto_fit_margin_bytes > free + reclaimable) {
+            throw std::runtime_error("insufficient GPU memory for " + std::to_string(count) +
+                                     " execution slots at " + std::to_string(ctx) + " tokens each");
+        }
+        requests_.resize(static_cast<std::size_t>(count));
+        log::info("native slots: allocated " + std::to_string(count) + " x " +
+                  std::to_string(ctx) + " tokens; additional KV bytes at full context=" +
+                  std::to_string(remaining) + ", free GPU bytes=" + std::to_string(free) +
+                  ", reclaimable expert cache bytes=" + std::to_string(reclaimable));
+    }
+
+    GenerateStats finish_slot(ActiveRequest& request, FinishReason finish, bool keep_state) {
+        if (request.generated.empty()) {
+            request.stats.prefill_s = seconds_since(request.started);
+            request.stats.ttft_s = request.stats.prefill_s;
+        }
+        request.stats.finish = finish;
+        request.completed = true;
+        request.keep_state = keep_state && request.prompt.images.empty();
+        finalize_request_metrics(request.stats);
+        return request.stats;
+    }
+
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -463,6 +684,8 @@ class LiveEngine final : public Engine {
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
     std::unique_ptr<Session> session_;
+    std::vector<ExtraSlot> extra_slots_;
+    std::vector<std::unique_ptr<ActiveRequest>> requests_;
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};

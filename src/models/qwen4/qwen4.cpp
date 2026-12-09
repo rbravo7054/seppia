@@ -68,6 +68,12 @@ std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan 
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
 }
 
+std::shared_ptr<SharedResources> make_shared_resources() {
+    auto shared = std::make_shared<SharedResources>();
+    shared->stream = cuda::OwnedStream::create(true);
+    return shared;
+}
+
 void report_cache(const Weights& w) noexcept {
     kernels::moe::cache::Stats sum{};
     int layers = 0;
@@ -139,16 +145,22 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         }
         moe_cache_live_slots = target_slots;
     }
+    ++moe_cache_epoch;
+    if (moe_cache_epoch == 0) ++moe_cache_epoch;
     return was_active != any_active();
 }
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
 
 Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
+    : Qwen4Runtime(cfg, std::move(edit_plan), nullptr) {}
+
+Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan,
+                           std::shared_ptr<SharedResources> shared)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : ModelConfig::qwen4_35b_a3b()),
       edit_plan_(std::move(edit_plan)),
-      stream_(cuda::OwnedStream::create(true)),
+      shared_(shared ? std::move(shared) : make_shared_resources()),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     if (edit_plan_.is_active()) {
@@ -181,20 +193,27 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
-    weights_ = load_weights(cfg_, model_, stream_.get());
+    if (!shared_->weights) {
+        shared_->weights = load_weights(cfg_, model_, shared_->stream.get());
+        if (!cfg_.vision_disabled) {
+            std::optional<std::filesystem::path> vpath = cfg_.vision_path;
+            if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
+            if (vpath.has_value()) {
+                shared_->vision = std::make_unique<VisionEncoder>(
+                    *vpath, cfg_.facts, cfg_.profile.precision.paths,
+                    cfg_.profile.precision.vision, shared_->stream.get());
+            }
+        }
+    }
+    SEPPIA_CHECK(shared_->weights != nullptr && shared_->stream,
+                 "qwen4: shared resources are incomplete");
+    stream_ = shared_->stream.get();
+    weights_ = shared_->weights.get();
+    vision_ = shared_->vision.get();
+    state_->moe_cache_epoch_seen = weights_->moe_cache_epoch;
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
-
-    if (!cfg_.vision_disabled) {
-        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
-        if (vpath.has_value()) {
-            vision_ = std::make_unique<VisionEncoder>(*vpath, cfg_.facts,
-                                                      cfg_.profile.precision.paths,
-                                                      cfg_.profile.precision.vision, stream_.get());
-        }
-    }
 
     const gpu::Paths& paths = cfg_.profile.precision.paths;
     auto& ps = perf::state();
@@ -214,15 +233,77 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
     graphs_.clear();
-    vision_.reset();
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
     }
     if (state_ && state_->aux_stream) {
         cuda::drain_teardown(state_->aux_stream.get());
     }
-    cuda::drain_teardown(stream_.get());
-    if (weights_ != nullptr) report_cache(*weights_);
+    cuda::drain_teardown(stream_);
+    if (shared_ && shared_.use_count() == 1 && weights_ != nullptr) report_cache(*weights_);
+}
+
+void Qwen4Runtime::sync_moe_cache_epoch() noexcept {
+    if (weights_ == nullptr || state_ == nullptr ||
+        state_->moe_cache_epoch_seen == weights_->moe_cache_epoch) {
+        return;
+    }
+    graphs_.clear();
+    state_->moe_cache_epoch_seen = weights_->moe_cache_epoch;
+}
+
+std::unique_ptr<Qwen4Runtime> Qwen4Runtime::make_additional_slot() const {
+    edit::Plan slot_plan{};
+    slot_plan.hash = edit_plan_.hash;
+    return std::unique_ptr<Qwen4Runtime>(new Qwen4Runtime(cfg_, std::move(slot_plan), shared_));
+}
+
+std::unique_ptr<ModelRuntime> Qwen4Runtime::clone_execution_slot() const {
+    return make_additional_slot();
+}
+
+std::size_t Qwen4Runtime::unmapped_context_bytes() const noexcept {
+    const auto max = kv_layout_bytes(state_->kv_fmt, state_->max_ctx, model_);
+    std::size_t bytes = 0;
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto i = static_cast<std::size_t>(f);
+        bytes += heap_grow_delta(state_->kv_k_heaps[i], max.k) +
+                 heap_grow_delta(state_->kv_v_heaps[i], max.v) +
+                 heap_grow_delta(state_->qsa_pool_heaps[i], max.pool) +
+                 heap_grow_delta(state_->kv_aux_heaps[i], max.aux);
+    }
+    return bytes;
+}
+
+std::size_t Qwen4Runtime::reclaimable_cache_bytes() const noexcept {
+    std::size_t bytes = 0;
+    for (const MoeCachePlane& plane : weights_->moe_cache_planes) {
+        const std::size_t floor = static_cast<std::size_t>(weights_->moe_cache_floor_slots) *
+                                  plane.stride_bytes;
+        const std::size_t gran = plane.heap.granularity_bytes();
+        const std::size_t mapped_floor = gran > 0 ? math::align_up(floor, gran) : floor;
+        const std::size_t mapped = plane.heap.mapped_bytes();
+        if (mapped > mapped_floor) bytes += mapped - mapped_floor;
+    }
+    return bytes;
+}
+
+void Qwen4Runtime::reserve_slot_memory(std::size_t required_free) {
+    std::size_t free = 0;
+    std::size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    while (free < required_free && weights_->moe_cache_slot_bytes > 0 &&
+           weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
+        const auto shortfall = math::ceil_div(required_free - free, weights_->moe_cache_slot_bytes);
+        const int removable = weights_->moe_cache_live_slots - weights_->moe_cache_floor_slots;
+        const int drop = static_cast<int>(std::min(shortfall, static_cast<std::size_t>(removable)));
+        (void)weights_->set_moe_cache_slots(weights_->moe_cache_live_slots - drop, stream_);
+        sync_moe_cache_epoch();
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    }
+    if (free < required_free) {
+        throw std::runtime_error("qwen4: insufficient GPU memory for another execution slot");
+    }
 }
 
 draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
@@ -286,6 +367,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
     const std::size_t tail_b =
         static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
+    const bool spec_enabled = (drafter_ != nullptr);
 
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
@@ -345,10 +427,22 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             t_off[static_cast<std::size_t>(f)] = model::bump_offset(b, tail_b, k_align_bytes);
         }
         state_->qsa_tail_arena.resize(b.used_bytes(k_align_bytes));
+        state_->qsa_tail_stride_bytes = math::align_up(tail_b, k_align_bytes);
         for (int f = 0; f < state_->num_full; ++f) {
             state_->qsa_k_tail[f] = reinterpret_cast<float*>(
                 state_->qsa_tail_arena.at(t_off[static_cast<std::size_t>(f)]));
         }
+    }
+
+    if (spec_enabled) {
+        state_->qsa_tail_snap_arena.resize(state_->qsa_tail_arena.capacity_bytes());
+        const std::size_t spec_row_bytes =
+            static_cast<std::size_t>(idx_hd) * sizeof(__nv_bfloat16);
+        state_->qsa_spec_keys_stride_bytes =
+            math::align_up(static_cast<std::size_t>(k_max_decode_m) * spec_row_bytes,
+                           k_align_bytes);
+        state_->qsa_spec_keys_arena.resize(
+            state_->qsa_spec_keys_stride_bytes * static_cast<std::size_t>(state_->num_full));
     }
 
     state_->kv_grow_active = cfg_.kv_grow && ctx_tokens > k_kv_grow_init_tokens;
@@ -402,7 +496,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->ple_conv = reinterpret_cast<float*>(state_->ple_state_arena.data());
     }
 
-    const bool spec_enabled = (drafter_ != nullptr);
     if (spec_enabled) {
         constexpr int k_rec_snap_slots = k_max_decode_m - 1;
         const std::size_t conv_elems = gdn_conv_layer_elems(model_);
@@ -467,8 +560,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             CUDA_CHECK(cudaMemcpyAsync(
                 state_->dev_rollback_regions, regions.data(),
                 regions.size() * sizeof(kernels_q4::RollbackRegion), cudaMemcpyHostToDevice,
-                stream_.get()));
-            cuda::sync_setup(stream_.get());
+                stream_));
+            cuda::sync_setup(stream_);
         }
     }
 
@@ -780,7 +873,8 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                 1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
                                             weights_->moe_cache_live_slots - drop);
-            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
+            (void)weights_->set_moe_cache_slots(next_slots, stream_);
+            sync_moe_cache_epoch();
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         }
     }
@@ -788,14 +882,14 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
         is_initial ? KvLayoutBytes{} : kv_layout_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_);
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], b.k, step.k, stream_.get());
-        grow_and_zero(state_->kv_v_heaps[fi], state_->kv_v[f], b.v, step.v, stream_.get());
+        grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], b.k, step.k, stream_);
+        grow_and_zero(state_->kv_v_heaps[fi], state_->kv_v[f], b.v, step.v, stream_);
         if (b.aux > 0) {
             grow_and_zero(state_->kv_aux_heaps[fi], state_->kv_aux[f], b.aux, step.aux,
-                          stream_.get());
+                          stream_);
         }
         grow_and_zero(state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], b.pool, step.pool,
-                      stream_.get());
+                      stream_);
     }
     state_->mapped_ctx = target_tokens;
     if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
@@ -811,7 +905,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
 void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_);
     const int prev_ctx = state_->mapped_ctx;
-    cuda::sync_setup(stream_.get());
+    cuda::sync_setup(stream_);
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         state_->kv_k_heaps[fi].shrink(b.k);
@@ -842,7 +936,8 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     }
     if (next_slots > weights_->moe_cache_live_slots) {
         const int prev_slots = weights_->moe_cache_live_slots;
-        if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
+        (void)weights_->set_moe_cache_slots(next_slots, stream_);
+        sync_moe_cache_epoch();
         char msg[160];
         std::snprintf(msg, sizeof(msg),
                       "qwen4: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots",
@@ -857,9 +952,10 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
-    kernels::dense::q8_1_prewarm_scratch(stream_.get());
-    cuda::sync_setup(stream_.get());
+    kernels::dense::q8_1_prewarm_scratch(stream_);
+    cuda::sync_setup(stream_);
     reset_state();
+    state_->moe_cache_epoch_seen = weights_->moe_cache_epoch;
     perf::state().decode_graph.hit(graphs_enabled_, "disabled by config", false);
     if (drafter_ != nullptr || cfg_.enable_spec) {
         perf::state().spec_graph.hit(graphs_enabled_, "disabled by config", false);
@@ -869,15 +965,15 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
 void Qwen4Runtime::reset_state() {
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
-                                   state_->gdn_arena.capacity_bytes(), stream_.get()));
+                                   state_->gdn_arena.capacity_bytes(), stream_));
     }
     if (state_->ple_state_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->ple_state_arena.data(), 0,
-                                   state_->ple_state_arena.capacity_bytes(), stream_.get()));
+                                   state_->ple_state_arena.capacity_bytes(), stream_));
     }
     if (state_->qsa_tail_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->qsa_tail_arena.data(), 0,
-                                   state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
+                                   state_->qsa_tail_arena.capacity_bytes(), stream_));
     }
     if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
         set_kv_mapped_tokens(state_->init_mapped_ctx);
@@ -885,24 +981,24 @@ void Qwen4Runtime::reset_state() {
     for (int f = 0; f < state_->num_full; ++f) {
         const std::size_t mapped_b = state_->qsa_pool_heaps[static_cast<std::size_t>(f)].mapped_bytes();
         if (mapped_b > 0 && state_->qsa_k_pool[f] != nullptr) {
-            CUDA_CHECK(cudaMemsetAsync(state_->qsa_k_pool[f], 0, mapped_b, stream_.get()));
+            CUDA_CHECK(cudaMemsetAsync(state_->qsa_k_pool[f], 0, mapped_b, stream_));
         }
     }
     if (state_->head_counters && state_->head_counter_bytes > 0) {
         CUDA_CHECK(
-            cudaMemsetAsync(state_->head_counters, 0, state_->head_counter_bytes, stream_.get()));
+            cudaMemsetAsync(state_->head_counters, 0, state_->head_counter_bytes, stream_));
     }
     if (state_->moe_counters && state_->moe_counter_bytes > 0) {
         CUDA_CHECK(
-            cudaMemsetAsync(state_->moe_counters, 0, state_->moe_counter_bytes, stream_.get()));
+            cudaMemsetAsync(state_->moe_counters, 0, state_->moe_counter_bytes, stream_));
     }
     if (state_->router_counters && state_->router_counter_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(state_->router_counters, 0, state_->router_counter_bytes,
-                                   stream_.get()));
+                                   stream_));
     }
     if (state_->gdn_norm_counters && state_->gdn_norm_counter_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_norm_counters, 0, state_->gdn_norm_counter_bytes,
-                                   stream_.get()));
+                                   stream_));
     }
     state_->token_history.clear();
     state_->cur_pos = 0;
@@ -924,12 +1020,12 @@ void Qwen4Runtime::save_device_checkpoint() {
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_gdn, state_->gdn_arena.data(),
                                    state_->gdn_arena.capacity_bytes(), cudaMemcpyDeviceToDevice,
-                                   stream_.get()));
+                                   stream_));
     }
     if (state_->has_ple && state_->ple_state_arena) {
         CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_ple, state_->ple_state_arena.data(),
                                    state_->ple_state_arena.capacity_bytes(),
-                                   cudaMemcpyDeviceToDevice, stream_.get()));
+                                   cudaMemcpyDeviceToDevice, stream_));
     }
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -940,21 +1036,21 @@ void Qwen4Runtime::save_device_checkpoint() {
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->ckpt_qsa_tail) +
                                        static_cast<std::size_t>(f) * tail_b,
                                    state_->qsa_k_tail[f], tail_b, cudaMemcpyDeviceToDevice,
-                                   stream_.get()));
+                                   stream_));
     }
     if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
         for (int f = 0; f < state_->num_full; ++f) {
             CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_kv_k_win[f], state_->kv_k_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
-                                       stream_.get()));
+                                       stream_));
             CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_kv_v_win[f], state_->kv_v_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
-                                       stream_.get()));
+                                       stream_));
         }
     }
     CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_logits, state_->dev_logits,
                                static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
-                               cudaMemcpyDeviceToDevice, stream_.get()));
+                               cudaMemcpyDeviceToDevice, stream_));
     state_->ckpt_token_history = state_->token_history;
     state_->ckpt_pos = state_->cur_pos;
     state_->ckpt_rope_pos_delta = state_->rope_pos_delta;
@@ -964,12 +1060,12 @@ void Qwen4Runtime::restore_device_checkpoint() {
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemcpyAsync(state_->gdn_arena.data(), state_->ckpt_gdn,
                                    state_->gdn_arena.capacity_bytes(), cudaMemcpyDeviceToDevice,
-                                   stream_.get()));
+                                   stream_));
     }
     if (state_->has_ple && state_->ple_state_arena) {
         CUDA_CHECK(cudaMemcpyAsync(state_->ple_state_arena.data(), state_->ckpt_ple,
                                    state_->ple_state_arena.capacity_bytes(),
-                                   cudaMemcpyDeviceToDevice, stream_.get()));
+                                   cudaMemcpyDeviceToDevice, stream_));
     }
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -980,16 +1076,16 @@ void Qwen4Runtime::restore_device_checkpoint() {
         CUDA_CHECK(cudaMemcpyAsync(state_->qsa_k_tail[f],
                                    static_cast<const std::byte*>(state_->ckpt_qsa_tail) +
                                        static_cast<std::size_t>(f) * tail_b,
-                                   tail_b, cudaMemcpyDeviceToDevice, stream_.get()));
+                                   tail_b, cudaMemcpyDeviceToDevice, stream_));
     }
     if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
         for (int f = 0; f < state_->num_full; ++f) {
             CUDA_CHECK(cudaMemcpyAsync(state_->kv_k_win[f], state_->ckpt_kv_k_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
-                                       stream_.get()));
+                                       stream_));
             CUDA_CHECK(cudaMemcpyAsync(state_->kv_v_win[f], state_->ckpt_kv_v_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
-                                       stream_.get()));
+                                       stream_));
         }
     }
     state_->token_history = state_->ckpt_token_history;
@@ -1102,8 +1198,8 @@ void Qwen4Runtime::copy_logits_to_host(const float* logits_dev, std::span<float>
                  "qwen4::copy_logits_to_host: invalid buffer");
     CUDA_CHECK(cudaMemcpyAsync(out_host.data(), logits_dev,
                                static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream_.get()));
-    cuda::sync_download(stream_.get());
+                               cudaMemcpyDeviceToHost, stream_));
+    cuda::sync_download(stream_);
 }
 
 }  // namespace seppia::models::qwen4

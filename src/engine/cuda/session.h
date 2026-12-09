@@ -32,18 +32,31 @@ class Session {
         bool cancelled = false;
     };
 
+    struct PendingPrefill {
+        std::span<const int32_t> ids;
+        PrefillOutcome outcome;
+        std::unique_ptr<models::PrefillCursor> cursor;
+    };
+
     Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
             int min_park_tokens) noexcept;
 
     PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
+    PendingPrefill begin_prefill(const Prompt& prompt, CancelToken cancel);
+    std::optional<PrefillOutcome> step_prefill(PendingPrefill& pending);
     void note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void forget_state() noexcept;
     bool park_checkpoint();
+    PrefillOutcome reusable_prefix(std::span<const int32_t> ids) const noexcept;
 
     int used_ctx_tokens() const noexcept { return static_cast<int>(tokens_in_state_.size()); }
 
   private:
     void reset_all();
+    PrefillOutcome prepare_prompt(std::span<const int32_t> ids);
+    models::PrefillRequest prefill_request(const Prompt& prompt, int start, CancelToken cancel);
+    PrefillOutcome finish_prefill(std::span<const int32_t> ids, PrefillOutcome outcome,
+                                  const models::PrefillResult& result);
 
     models::ModelRuntime& runtime_;
     draft::Drafter* drafter_ = nullptr;

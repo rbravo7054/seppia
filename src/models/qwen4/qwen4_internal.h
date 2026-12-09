@@ -139,6 +139,7 @@ struct Weights {
     int moe_cache_live_slots = 0;
     int moe_cache_floor_slots = 0;
     std::size_t moe_cache_slot_bytes = 0;
+    uint64_t moe_cache_epoch = 0;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -160,6 +161,12 @@ struct Weights {
     bool exl3_mtp_disabled = false;
 };
 
+struct SharedResources {
+    cuda::OwnedStream stream;
+    std::unique_ptr<Weights> weights;
+    std::unique_ptr<VisionEncoder> vision;
+};
+
 struct GraphKey {
     int m = 1;
     bool snapshots = false;
@@ -168,6 +175,7 @@ struct GraphKey {
 };
 
 struct State {
+    uint64_t moe_cache_epoch_seen = 0;
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
     int mapped_ctx = 0;
@@ -191,6 +199,10 @@ struct State {
     void* kv_v_win[kv::k_max_full_visits]{};
 
     cuda::Arena qsa_tail_arena;
+    cuda::Arena qsa_tail_snap_arena;
+    cuda::Arena qsa_spec_keys_arena;
+    std::size_t qsa_tail_stride_bytes = 0;
+    std::size_t qsa_spec_keys_stride_bytes = 0;
     std::array<cuda::Heap, kv::k_max_full_visits> qsa_pool_heaps;
     float* qsa_k_tail[kv::k_max_full_visits]{};
     uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
@@ -322,11 +334,12 @@ class Qwen4Runtime final : public ModelRuntime {
   public:
     Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
     ~Qwen4Runtime() noexcept override;
+    std::unique_ptr<Qwen4Runtime> make_additional_slot() const;
 
     const ModelConfig& config() const noexcept override { return model_; }
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
     const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
-    Stream stream() const noexcept override { return stream_.get(); }
+    Stream stream() const noexcept override { return stream_; }
     const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
     const weights::Policy& resolved_policy() const noexcept override {
         return weights_->resolved_policy;
@@ -349,6 +362,16 @@ class Qwen4Runtime final : public ModelRuntime {
     void bind_drafter(draft::Drafter* drafter) override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
+    std::unique_ptr<ModelRuntime> clone_execution_slot() const override;
+    std::size_t unmapped_context_bytes() const noexcept override;
+    std::size_t reclaimable_cache_bytes() const noexcept override;
+    void reserve_slot_memory(std::size_t required_free) override;
+    std::unique_ptr<PrefillCursor> start_bounded_prefill(
+        const PrefillRequest& req, draft::Drafter* drafter) override;
+    std::unique_ptr<DecodeCursor> start_bounded_decode(
+        const float* first_logits_dev, int start_pos, int max_new_tokens,
+        const Sampling& sampling, std::span<const int32_t> stop_ids, draft::Drafter* drafter,
+        std::span<const int32_t> prompt_ids) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -386,6 +409,106 @@ class Qwen4Runtime final : public ModelRuntime {
 
   private:
     friend class MtpDrafter;
+
+    Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan,
+                 std::shared_ptr<SharedResources> shared);
+    void sync_moe_cache_epoch() noexcept;
+
+    // CUDA State and drafter buffers are owned by the corresponding runtime and drafter.
+    // The shared compute stream is used by one scheduler worker.
+    class BoundedSpec;
+    class BoundedPlain;
+    class BoundedPrefill;
+
+    struct SpecDecodeContinuation {
+        const Qwen4Runtime* owner = nullptr;
+        const float* first_logits_dev = nullptr;
+        int max_new_tokens = 0;
+        std::vector<int32_t> stop_ids;
+        std::shared_ptr<TokenConstraint> constraint_owner;
+        TokenConstraint* constraint = nullptr;
+        draft::Drafter* drafter = nullptr;
+
+        nn::Sampler sampler{};
+        kernels::head::SamplerRng rng{};
+        LogitModifier modifier{};
+        SpecStats stats{};
+        int pos = 0;
+        int32_t anchor = 0;
+        uint64_t draft_seed = 0;
+        draft::Proposal proposal{};
+        const uint16_t* taps_dev = nullptr;
+        int wide_chunk_cap = 0;
+        bool can_wide_verify = false;
+        bool need_dflash_taps = false;
+        std::array<int32_t, draft::k_suffix_wide_max_tokens + 1> batch_tokens{};
+        std::array<int32_t, draft::k_suffix_wide_max_tokens + 1> committed{};
+        bool initialized = false;
+        bool done = false;
+    };
+
+    struct PlainDecodeContinuation {
+        const Qwen4Runtime* owner = nullptr;
+        const float* logits = nullptr;
+        int max_new_tokens = 0;
+        std::vector<int32_t> forced;
+        std::vector<int32_t> stop_ids;
+        std::shared_ptr<TokenConstraint> constraint_owner;
+        TokenConstraint* constraint = nullptr;
+        nn::Sampler sampler{};
+        kernels::head::SamplerRng rng{};
+        LogitModifier modifier{};
+        SpecStats stats{};
+        int pos = 0;
+        bool done = false;
+    };
+
+    // The request spans remain borrowed; the caller must retain the Prompt while this is live.
+    // CUDA State and PLE staging remain runtime-owned, so chunks still require exclusive stepping.
+    struct PrefillContinuation {
+        struct EncodedImage {
+            int begin = 0;
+            int end = 0;
+            cuda::DeviceBuffer emb;
+        };
+
+        const Qwen4Runtime* owner = nullptr;
+        PrefillRequest request{};
+        draft::Drafter* active_drafter = nullptr;
+        bool record_taps = false;
+        int total = 0;
+        int processed = 0;
+        int chunk_cap = 0;
+        int hidden = 0;
+        int hc_count = 0;
+        int hc_dim = 0;
+        int ple_layer = -1;
+        bool has_images = false;
+        std::vector<int32_t> mrope_thw;
+        std::vector<EncodedImage> encoded_imgs;
+        std::vector<int32_t> all_sanitized;
+        PrefillResult result{};
+        bool done = false;
+    };
+
+    SpecDecodeContinuation begin_spec_decode(
+        const float* first_logits_dev, int start_pos, int max_new_tokens,
+        const Sampling& sampling, std::span<const int32_t> stop_ids,
+        draft::Drafter& drafter, std::span<const int32_t> prompt_ids);
+    void step_spec_decode(
+        SpecDecodeContinuation& continuation,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens,
+        CancelToken cancel);
+    PlainDecodeContinuation begin_plain_decode(
+        const float* first_logits_dev, int start_pos, int max_new_tokens,
+        const Sampling& sampling, std::span<const int32_t> stop_ids,
+        std::span<const int32_t> prompt_ids);
+    void step_plain_decode(
+        PlainDecodeContinuation& continuation,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens,
+        CancelToken cancel);
+    PrefillContinuation begin_prefill(const PrefillRequest& request, draft::Drafter* drafter);
+    void step_prefill(PrefillContinuation& continuation);
 
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
@@ -448,7 +571,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa) const;
+                                            bool sparse_qsa, bool record_snapshots) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -491,10 +614,11 @@ class Qwen4Runtime final : public ModelRuntime {
     RuntimeConfig cfg_{};
     ModelConfig model_{};
     edit::Plan edit_plan_{};
-    cuda::OwnedStream stream_;
-    std::unique_ptr<Weights> weights_;
+    std::shared_ptr<SharedResources> shared_;
+    Stream stream_ = nullptr;
+    Weights* weights_ = nullptr;
     std::unique_ptr<State> state_;
-    std::unique_ptr<VisionEncoder> vision_;
+    VisionEncoder* vision_ = nullptr;
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;

@@ -747,9 +747,7 @@ Json opt_json(const std::optional<T>& v) {
     return v.has_value() ? Json(*v) : Json();
 }
 
-Json stats_json(const LiveStats& s, const SchedulerStats& q) {
-    const GenerateStats& lr = s.last_request;
-    const telemetry::Snapshot tel = telemetry::sample();
+static Json generation_stats_json(const GenerateStats& lr) {
     const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
     const double prefill_tok_s = lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
     const double decode_tok_s =
@@ -760,6 +758,46 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q) {
         lr.spec_rounds > 0
             ? static_cast<double>(lr.spec_accepted_tokens + lr.spec_rounds) / static_cast<double>(lr.spec_rounds)
             : 0.0;
+
+    return Json{{"prompt_tokens", lr.prompt_tokens},
+                {"reused_tokens", lr.reused_tokens},
+                {"generated_tokens", lr.generated_tokens},
+                {"prefill_s", lr.prefill_s},
+                {"decode_s", lr.decode_s},
+                {"ttft_s", lr.ttft_s},
+                {"prefill_tok_s", prefill_tok_s},
+                {"decode_tok_s", decode_tok_s},
+                {"spec_rounds", lr.spec_rounds},
+                {"spec_accepted_tokens", lr.spec_accepted_tokens},
+                {"spec_tokens_per_round", spec_tpr},
+                {"reuse", std::string(name_of(lr.reuse))},
+                {"finish", std::string(name_of(lr.finish))}};
+}
+
+Json stats_json(const LiveStats& s, const SchedulerStats& q, int configured_slots,
+                int context_per_slot) {
+    const telemetry::Snapshot tel = telemetry::sample();
+    Json slot_details = Json::array();
+    for (std::size_t index = 0; index < q.slots.size(); ++index) {
+        const SchedulerSlotStats& slot = q.slots[index];
+        Json active;
+        if (slot.active_request) {
+            const ActiveRequestStats& request = *slot.active_request;
+            active = Json{{"id", request.request_id},
+                          {"phase", request.phase},
+                          {"prompt_tokens", request.prompt_tokens},
+                          {"reused_tokens", opt_json(request.reused_tokens)},
+                          {"emitted_tokens", request.emitted_tokens}};
+        }
+        Json last;
+        if (slot.last_request) {
+            last = generation_stats_json(slot.last_request->generation);
+            last["id"] = slot.last_request->request_id;
+        }
+        slot_details.push_back(Json{{"index", index},
+                                    {"active_request", std::move(active)},
+                                    {"last_request", std::move(last)}});
+    }
 
     return Json{
         {"model", s.model_id},
@@ -801,20 +839,13 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q) {
          {{"running", q.running},
           {"waiting", q.waiting},
           {"max_queue", q.max_queue}}},
-        {"last_request",
-         {{"prompt_tokens", lr.prompt_tokens},
-          {"reused_tokens", lr.reused_tokens},
-          {"generated_tokens", lr.generated_tokens},
-          {"prefill_s", lr.prefill_s},
-          {"decode_s", lr.decode_s},
-          {"ttft_s", lr.ttft_s},
-          {"prefill_tok_s", prefill_tok_s},
-          {"decode_tok_s", decode_tok_s},
-          {"spec_rounds", lr.spec_rounds},
-          {"spec_accepted_tokens", lr.spec_accepted_tokens},
-          {"spec_tokens_per_round", spec_tpr},
-          {"reuse", std::string(name_of(lr.reuse))},
-          {"finish", std::string(name_of(lr.finish))}}},
+        {"slots",
+         {{"configured", configured_slots},
+          {"capacity", q.slot_capacity},
+          {"busy", q.busy_slots},
+          {"context_per_slot", context_per_slot},
+          {"details", std::move(slot_details)}}},
+        {"last_request", generation_stats_json(s.last_request)},
     };
 }
 

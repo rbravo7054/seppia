@@ -893,6 +893,36 @@ rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, in
     else rollback_copy_tile<float>(sm_reg.snap_base, snap_off, dst, rem, tid);
 }
 
+__global__ void __launch_bounds__(k_threads)
+restore_qsa_tail_kernel(const __nv_bfloat16* __restrict__ spec_keys,
+                        const float* __restrict__ old_tail, float* __restrict__ live_tail,
+                        int num_full, int tail_stride_elems, int spec_layer_stride_elems,
+                        int spec_row_stride_elems, int ratio, int head_dim, int64_t round_pos,
+                        int64_t committed_end) {
+    const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    const int layer_elems = ratio * head_dim;
+    const int total_elems = num_full * layer_elems;
+    if (idx >= total_elems) return;
+
+    const int layer = idx / layer_elems;
+    const int row = (idx / head_dim) % ratio;
+    const int col = idx % head_dim;
+    const int64_t tail_start = (committed_end / ratio) * ratio;
+    const int64_t pos = tail_start + row;
+    if (pos >= committed_end) return;
+    const std::size_t dst_off = static_cast<std::size_t>(layer) * tail_stride_elems +
+                                static_cast<std::size_t>(row) * head_dim + col;
+    if (pos < round_pos) {
+        live_tail[dst_off] = old_tail[dst_off];
+    } else {
+        const std::size_t src_off = static_cast<std::size_t>(layer) * spec_layer_stride_elems +
+                                    static_cast<std::size_t>(pos - round_pos) *
+                                        spec_row_stride_elems +
+                                    col;
+        live_tail[dst_off] = __bfloat162float(spec_keys[src_off]);
+    }
+}
+
 __device__ __forceinline__ float softplus_f32(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
@@ -1422,6 +1452,28 @@ void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regio
     SEPPIA_CHECK(dev_regions != nullptr, "qwen4::rollback_recurrent_batched: null dev_regions");
     rollback_recurrent_batched_kernel<<<static_cast<unsigned>(total_ctas), k_threads, 0, stream>>>(
         dev_regions, num_regions, accepted_idx);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void restore_qsa_tail(const __nv_bfloat16* spec_keys, const float* old_tail, float* live_tail,
+                      int num_full, int tail_stride_elems, int spec_layer_stride_elems,
+                      int spec_row_stride_elems, int spec_rows, int ratio, int head_dim,
+                      int64_t round_pos, int64_t committed_end, cudaStream_t stream) {
+    SEPPIA_CHECK(ratio > 0 && head_dim > 0 && round_pos >= 0 && round_pos <= committed_end,
+                 "qwen4::restore_qsa_tail: invalid position or shape");
+    if (num_full <= 0 || committed_end % ratio == 0) return;
+    SEPPIA_CHECK(spec_keys != nullptr && old_tail != nullptr && live_tail != nullptr,
+                 "qwen4::restore_qsa_tail: null buffer");
+    SEPPIA_CHECK(tail_stride_elems >= ratio * head_dim && spec_layer_stride_elems > 0 &&
+                     spec_row_stride_elems >= head_dim && spec_rows >= 0 &&
+                     spec_rows <= spec_layer_stride_elems / spec_row_stride_elems &&
+                     committed_end - round_pos <= spec_rows,
+                 "qwen4::restore_qsa_tail: invalid shape");
+    const int total_elems = num_full * ratio * head_dim;
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(total_elems, k_threads));
+    restore_qsa_tail_kernel<<<grid, k_threads, 0, stream>>>(
+        spec_keys, old_tail, live_tail, num_full, tail_stride_elems, spec_layer_stride_elems,
+        spec_row_stride_elems, ratio, head_dim, round_pos, committed_end);
     CUDA_CHECK(cudaGetLastError());
 }
 

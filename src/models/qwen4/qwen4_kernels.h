@@ -112,6 +112,11 @@ static_assert(!std::is_polymorphic_v<RollbackRegion>);
 void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
                                 int accepted_idx, cudaStream_t stream);
 
+void restore_qsa_tail(const __nv_bfloat16* spec_keys, const float* old_tail, float* live_tail,
+                      int num_full, int tail_stride_elems, int spec_layer_stride_elems,
+                      int spec_row_stride_elems, int spec_rows, int ratio, int head_dim,
+                      int64_t round_pos, int64_t committed_end, cudaStream_t stream);
+
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);
