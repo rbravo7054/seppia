@@ -35,7 +35,7 @@ Counts come from `git diff --numstat` and include comments and blank lines. Docu
 
 Tested December 9, 2026 (Central), on the same RTX 3090 system: existing Unsloth Q4 weights and Q8_0 PLE, FP8 KV, DFlash2, 21 GiB native VRAM budget, 24 GiB host KV parking, disk parking off, and 150,000 configured context tokens per slot. GPU profile remained 255 W, +50 MHz core and +250 MHz reported memory offset.
 
-Every request had exactly **16,384 input tokens**, temperature 0, thinking disabled and no artificial output cap. The table uses the median of two warm repeated groups: total emitted tokens divided by the shared client wall interval. Responses were short, roughly 365–400 tokens, so this is a capacity/restart check rather than a sustained long-output benchmark.
+Every request had exactly **16,384 input tokens**, temperature 0, thinking disabled and no artificial output cap. The table uses the median of two warm repeated groups: total emitted tokens divided by the shared client wall interval. Responses were short, roughly 365–449 tokens, so this is a capacity/restart check rather than a sustained long-output benchmark.
 
 | Build | Simultaneous active slots | Warm total tokens/s |
 | --- | ---: | ---: |
@@ -48,6 +48,8 @@ Every request had exactly **16,384 input tokens**, temperature 0, thinking disab
 All groups demonstrated simultaneous decode progress on distinct native slots, correct retrieval markers and native/client counts, cold reuse of zero and warm reuse of 16,384 tokens. Explicit JSON tag/product checks passed at each slot count. All nine matched old/new two-slot responses were byte-identical. Warm solo throughput changed by about +0.3%, and paired throughput by +0.2%; these small differences do not establish a release speedup.
 
 Four-slot cache-resize logs reached 205/256 expert positions per layer, and five-slot logs reached 192/256, versus 219/256 at initialization. Production stays at two slots. More slots shared approximately the same aggregate throughput and increased cold TTFT; they did not multiply compute capacity. These tests did not measure full 150K occupancy per slot or global quality parity. The final managed two-slot restart and all six standing cold/warm solo/pair checks passed; a complete host reboot was not performed.
+
+Detailed phase and per-request measurements, cache reuse, TTFT, draft acceptance, overlap samples and input hashes are available in the [v0.6.4 test data](benchmarks/multislot/v0.6.4-slots-2-through-5.json). The existing synthetic fixtures plus the recorded header substitutions reproduce all six inputs byte-for-byte. A later [production-route check](benchmarks/multislot/v0.6.4-production-check.json) also passed through authenticated LiteLLM and the admission router to this exact native build, with the correct structured result and zero automatic service restarts observed. This functional check is separate from the throughput measurements.
 
 ## Historical v0.6.3 measured results
 

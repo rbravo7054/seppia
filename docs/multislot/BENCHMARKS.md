@@ -1,5 +1,31 @@
 # Measured results and reproduction
 
+## Current v0.6.4 release and 2–5-slot campaign
+
+The production engine now uses source `6d2cab7382c4d977f604d1f681cbb9ea0dff0898`, with existing weights and runtime settings preserved. It is configured for two 150,000-token slots. The v0.6.4 binary and matched old binary hashes, exact fixture hashes, phase timings, per-request rates, DFlash2 acceptance, cache reuse and resource samples are in [the machine-readable campaign data](../../benchmarks/multislot/v0.6.4-slots-2-through-5.json).
+
+The retained campaign completed 54 natural responses to exact16,384-token prompts across old2, new2, new3, new4 and new5 arms. Cold and two repeated warm groups were run sequentially on the same GPU. All N requested slots showed simultaneous decode progress in multiple snapshots. Corresponding old/new two-slot outputs were byte-identical in all nine comparisons. Structured tag/product checks passed for every tested N. The final managed two-slot restart passed the separate six-request standing16K check.
+
+| Build | Active requests | Warm shared-wall median tokens/s |
+| --- | ---: | ---: |
+| v0.6.3 | 2 | 212.45 |
+| v0.6.4 | 2 | 212.89 |
+| v0.6.4 | 3 | 216.83 |
+| v0.6.4 | 4 | 215.77 |
+| v0.6.4 | 5 | 211.23 |
+
+These aggregate values use total emitted tokens over one shared client wall interval. They are not sums of independently timed request rates. The warm groups have almost no prefill; cold TTFT and full-wall rates are recorded separately. Output lengths are approximately365–449tokens, with no artificial output cap. Two warm repetitions do not establish a statistically significant speed difference or sustained long-output performance. This campaign did not fill all150K tokens in each slot.
+
+The existing `benchmarks/multislot/exact16k.json` supplies A/B/C. Extra D/E/F inputs change only the first `dataset parallel-B.` header to the matching label; exact replacements and SHA256 hashes are recorded in the data. Native token counts were rechecked as16384 for every input. The bundled smoke client covers one/two slots; the recorded3–5 campaign used a separate maintenance controller. Production stays at two slots, preserving more expert-cache headroom. Four-slot resize logs reach205/256 positions per layer and five-slot logs reach192/256.
+
+A subsequent [production-route functional check](../../benchmarks/multislot/v0.6.4-production-check.json) passed through authenticated LiteLLM/router/native serving without a restart or configuration change. The native request ID was correlated and the model returned the correct37×19 result. Zero automatic restarts were observed since deployment. Service availability plus one functional request is not a continuous-load soak.
+
+An initial controller attempt rejected the old build's correctly calculated but nested JSON because its prompt did not explicitly require flat keys. The fixture was made explicit and checked on the old build before the retained campaign. The failed format assertion did not demonstrate a new-engine regression.
+
+## Historical v0.6.3 measurements
+
+The sections below retain the original v0.6.3 evidence and its original source/binary attribution. They do not describe the current v0.6.4 deployment.
+
 ## Hardware and software
 
 The native GPU tests ran on one HP Z8 G4 with two Xeon Platinum 8160 processors, an RTX 3090 FTW3 24 GiB and 384 GiB installed host RAM, running Ubuntu 24.04.5 LTS. The 3090 had a 255 W power limit, +50 MHz core offset and +250 MHz reported memory offset. These were held constant across matched arms. The second GPU was assigned to speech and was not an inference helper in these measurements.

@@ -1,0 +1,22 @@
+{
+  "status": "pass",
+  "checked_utc": "2026-12-10T06:16:02.132508+00:00",
+  "source_revision": "6d2cab7382c4d977f604d1f681cbb9ea0dff0898",
+  "binary_sha256": "5ed7ffe1f7b1655359e2ca3e6cf1bdcfa071623ceb3ba2ee42a4dd6792157346",
+  "source_version": "0.6.4",
+  "production_slots": 2,
+  "context_per_slot": 150000,
+  "http_status": 200,
+  "correct_answer": {
+    "check": "build064-production",
+    "product": 703
+  },
+  "request_wall_s": 0.5074119567871094,
+  "restart_or_configuration_change": false,
+  "automated_benchmark": false,
+  "soak_scope": "Service remained running since deployment; this is one new routed functional check, not a continuous load soak.",
+  "route": "Authenticated LiteLLM -> admission router -> local compatibility API -> native Seppia",
+  "native_id_correlated": true,
+  "automatic_restarts_observed": 0,
+  "service_active_since_utc": "2026-12-10T04:23:23Z"
+}
