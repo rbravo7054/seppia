@@ -1,4 +1,4 @@
-> **Experimental native multi-slot serving:** Our implementation is on the [`multislot-v0.6.3`](https://github.com/rbravo7054/seppia/tree/multislot-v0.6.3) branch. It shares model weights across independent Qwen4 serving slots; two slots have been validated on Linux with an RTX 3090.
+> **Native multi-slot production fork:** Our configurable Qwen4 serving implementation is on [`multislot-v0.6.3`](https://github.com/rbravo7054/seppia/tree/multislot-v0.6.3). Use `--slots N` to select serving capacity; the deployed Z8 configuration uses two 150,000-token slots. This fork is intended for our preconfigured systems.
 >
 > [Build and launch](https://github.com/rbravo7054/seppia/blob/multislot-v0.6.3/docs/multislot/BUILD.md) · [Measured results](https://github.com/rbravo7054/seppia/blob/multislot-v0.6.3/docs/multislot/BENCHMARKS.md) · [Design](https://github.com/rbravo7054/seppia/blob/multislot-v0.6.3/docs/multislot/DESIGN.md)
 >
