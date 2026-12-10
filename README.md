@@ -4,9 +4,9 @@ I wanted to run two independent agents on one GPU while keeping Seppia's fast de
 
 We developed and tested it through a human-in-the-loop collaboration with Codex agents. It is running on my Linux workstation with two 150,000-token slots. The source is intended to be useful beyond that workstation; the measured results below come from one RTX 3090 system.
 
-**Status:** production fork for configurable native multi-slot Qwen4 serving, deployed on the owner's Z8 workstation with two 150,000-token slots and intended for the owner's finished systems. The deployed engine is the previously validated v0.6.3-based source; the current source is updated through upstream v0.6.4 and has not been deployed or GPU-validated. Slot count is configurable with `--slots N` and defaults to one; two slots were GPU-validated on Qwen4-35B-A3B UD-Q4_K_XL with DFlash2 on Linux/SM86. Two is the validated configuration, not a fixed architectural maximum. Larger counts depend on per-slot memory and mode checks and have not been GPU-tested. Other GPU/OS combinations also need testing. Scheduling shares execution resources; this is not packed target batching or a promise of double throughput.
+**Status:** production v0.6.4-based fork, deployed on the owner's Z8 workstation with **two 150,000-token slots** and intended for the owner's finished systems. `--slots N` is configurable and defaults to one. Simultaneous 2-, 3-, 4- and 5-slot operation was GPU-tested with 16,384-token inputs on Qwen4-35B-A3B UD-Q4_K_XL, DFlash2 and Linux/SM86. These capacity tests did not fill each 150K context. Production remains at two slots for expert-cache headroom; other models, GPUs, operating systems and larger counts need their own validation. Scheduling shares execution resources; it is not packed target batching.
 
-Upstream is [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia). The published multi-slot source snapshot is `87d43898e417903fc044470a021dc86bd6d5b3a9`, descended from `bce0ae5fc1020c80117af3a257e6f5a37af939c7`; the deployed, native-validated engine revision is `591f39f7ae35261c8ad5ff95129d90aa2b86e17c`, based on upstream `d42194aed7479cf794520764b5d1d5e0fd26c704`. The current integration merges upstream `2582038be933811be79ea593e87638ebe423ecee`. It adds upstream v0.6.4 changes while retaining native multi-slot scheduling, DFlash2 isolation and the suffix/corpus paths. New builds report `seppia v0.6.4`; the currently deployed validated build remains v0.6.3. Identify a checkout by its branch and commit as well as its version string.
+Upstream is [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia). The deployed engine was built from public revision `6d2cab7382c4d977f604d1f681cbb9ea0dff0898`, integrating upstream `2582038be933811be79ea593e87638ebe423ecee`, and reports `seppia v0.6.4`. Native multi-slot scheduling, DFlash2 isolation and the suffix/corpus paths are retained. The original published feature snapshot was `87d43898e417903fc044470a021dc86bd6d5b3a9`; earlier GPU evidence used local revision `591f39f7ae35261c8ad5ff95129d90aa2b86e17c` based on upstream `d42194aed7479cf794520764b5d1d5e0fd26c704`. Identify a checkout by its branch and commit as well as its version string.
 
 ## What changed
 
@@ -31,7 +31,25 @@ The original published multi-slot implementation at `bce0ae5fc1020c80117af3a257e
 
 Counts come from `git diff --numstat` and include comments and blank lines. Documentation and benchmark data are excluded. Some added lines replace existing code, so additions are not all new functionality.
 
-## Measured results
+## v0.6.4 update and simultaneous-slot checks
+
+Tested December 9, 2026 (Central), on the same RTX 3090 system: existing Unsloth Q4 weights and Q8_0 PLE, FP8 KV, DFlash2, 21 GiB native VRAM budget, 24 GiB host KV parking, disk parking off, and 150,000 configured context tokens per slot. GPU profile remained 255 W, +50 MHz core and +250 MHz reported memory offset.
+
+Every request had exactly **16,384 input tokens**, temperature 0, thinking disabled and no artificial output cap. The table uses the median of two warm repeated groups: total emitted tokens divided by the shared client wall interval. Responses were short, roughly 365–400 tokens, so this is a capacity/restart check rather than a sustained long-output benchmark.
+
+| Build | Simultaneous active slots | Warm total tokens/s |
+| --- | ---: | ---: |
+| Previous v0.6.3 | 2 | 212.45 |
+| Updated v0.6.4 | 2 | 212.89 |
+| Updated v0.6.4 | 3 | 216.83 |
+| Updated v0.6.4 | 4 | 215.77 |
+| Updated v0.6.4 | 5 | 211.23 |
+
+All groups demonstrated simultaneous decode progress on distinct native slots, correct retrieval markers and native/client counts, cold reuse of zero and warm reuse of 16,384 tokens. Explicit JSON tag/product checks passed at each slot count. All nine matched old/new two-slot responses were byte-identical. Warm solo throughput changed by about +0.3%, and paired throughput by +0.2%; these small differences do not establish a release speedup.
+
+Four-slot cache-resize logs reached 205/256 expert positions per layer, and five-slot logs reached 192/256, versus 219/256 at initialization. Production stays at two slots. More slots shared approximately the same aggregate throughput and increased cold TTFT; they did not multiply compute capacity. These tests did not measure full 150K occupancy per slot or global quality parity. The final managed two-slot restart and all six standing cold/warm solo/pair checks passed; a complete host reboot was not performed.
+
+## Historical v0.6.3 measured results
 
 All figures below are historical results from the original v0.6.3-based source using the existing Unsloth **UD-Q4_K_XL** weights and **Q8_0 PLE** table, FP8 KV and DFlash2. They do not measure the v0.6.4 integration. No expert skipping or output-forcing bias was enabled. Natural-output performance tests used temperature 0 and thinking disabled.
 
