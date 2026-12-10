@@ -233,28 +233,38 @@ std::string format_status_line(const HudState& state, bool color) {
     const HudInFlight& f = state.in_flight;
     if (!f.prefilled) {
         tint(line, color, palette::bone100, "prefill   ");
-        const bool has_est = f.rate_tok_s > 0.0 && f.prompt_tokens > 0;
-        double est_frac = 0.0;
-        if (has_est) {
-            est_frac = std::clamp((f.elapsed_s * f.rate_tok_s) /
-                                      static_cast<double>(f.prompt_tokens),
-                                  0.0, 0.99);
-            line += sfumato_bar(static_cast<float>(est_frac), k_bar_width, color);
+        const bool has_exact = f.prefill_total > 0;
+        const bool has_est = !has_exact && f.rate_tok_s > 0.0 && f.prompt_tokens > 0;
+        double frac = 0.0;
+        if (has_exact) {
+            frac = std::clamp(static_cast<double>(f.prefill_done) /
+                                  static_cast<double>(f.prefill_total),
+                              0.0, 1.0);
+            line += sfumato_bar(static_cast<float>(frac), k_bar_width, color);
+        } else if (has_est) {
+            frac = std::clamp((f.elapsed_s * f.rate_tok_s) /
+                                  static_cast<double>(f.prompt_tokens),
+                              0.0, 0.99);
+            line += sfumato_bar(static_cast<float>(frac), k_bar_width, color);
         } else {
             line += sfumato_wave_bar(f.elapsed_s, k_bar_width, color);
         }
         line += "   ";
-        if (f.reused_tokens > 0) {
+        if (has_exact) {
+            tint(line, color, palette::smoke300,
+                 format_commas(f.prefill_done) + " / " + format_commas(f.prefill_total) +
+                     " tok");
+        } else if (f.reused_tokens > 0) {
             tint(line, color, palette::smoke300,
                  "cache " + format_commas(f.reused_tokens) + " / " +
                      format_commas(f.prompt_tokens));
         } else {
             tint(line, color, palette::smoke300, format_commas(f.prompt_tokens) + " tok");
         }
-        if (has_est) {
+        if (has_exact || has_est) {
             append_sep(line, color);
-            std::snprintf(buf, sizeof(buf), "~%.0f%% est", 100.0 * est_frac);
-            tint(line, color, palette::smoke400, buf);
+            std::snprintf(buf, sizeof(buf), has_exact ? "%.0f%%" : "~%.0f%% est", 100.0 * frac);
+            tint(line, color, has_exact ? palette::bone100 : palette::smoke400, buf);
         }
         append_sep(line, color);
         std::snprintf(buf, sizeof(buf), "%.1f s", f.elapsed_s);
@@ -385,6 +395,12 @@ void HudTracker::feed(std::string_view word, std::string_view fields) {
         return;
     }
 
+    if (word == "prefill") {
+        if (!state_.in_flight.active) return;
+        state_.in_flight.prefill_done = field_int(fields, "done");
+        state_.in_flight.prefill_total = field_int(fields, "total");
+        return;
+    }
     if (word == "prefilled") {
         state_.in_flight.prefilled = true;
         state_.in_flight.reused_tokens = field_int(fields, "reused");
@@ -585,7 +601,7 @@ struct Hud::Impl {
     void note_log(std::string_view word, std::string_view fields) {
         std::lock_guard<std::mutex> lk(mu);
         if (word == "start") started = std::chrono::steady_clock::now();
-        if (word == "prefilled" || word == "decode") {
+        if (word == "prefill" || word == "prefilled" || word == "decode") {
             tracker.tick(std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
                              .count());
         }

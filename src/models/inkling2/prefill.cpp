@@ -3,6 +3,7 @@
 #include "core/cuda/check.h"
 #include "core/cuda/stream.h"
 #include "core/host/check.h"
+#include "core/host/log.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
 #include "models/common/suffix.h"
@@ -84,6 +85,7 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
     std::vector<ChunkImageSpan> chunk_imgs;
     int processed = 0;
 
+    log::progress("prefill", "done=0 total=" + std::to_string(total));
     while (processed < total) {
         if (req.cancel.is_requested()) {
             return PrefillResult{nullptr, processed, true};
@@ -105,6 +107,8 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
 
         processed += t_len;
         state_->length = req.start_pos + processed;
+        log::progress("prefill",
+                      "done=" + std::to_string(processed) + " total=" + std::to_string(total));
     }
 
     state_->save_checkpoint(scratch_->checkpoint_ptr, stream_.get());

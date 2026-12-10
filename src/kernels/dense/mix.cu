@@ -15,6 +15,7 @@ constexpr int k_ref_w = k_h / 4 / 32;
 constexpr int k_mix_t_dec = 192;
 constexpr int k_mix_t_pf = k_ref_w * 32;
 constexpr int k_experts = 128;
+constexpr int k_router_cl = 32;
 constexpr int k_l2_nw = 9;
 constexpr int k_l2_nt = 32 * k_l2_nw;
 constexpr int k_l2_grps = k_l2_nt / 8;
@@ -1499,19 +1500,18 @@ int max_active_l2_blocks() {
 template <int M>
 void launch_mix_router_m(int ns, const MixKernelArgs& ma, const RouterL2Args& rt,
                          uint32_t* counters, bool use_pdl, Stream stream) {
-    constexpr int k_cl = 32;
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
     dispatch_bool(has_copies, [&](auto hc_c) {
         dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
             constexpr bool k_hc = decltype(hc_c)::value;
             constexpr int k_ns = decltype(ns_c)::value;
             if constexpr (M <= 2 && !k_hc) {
-                launch_dense(mix_router_local_kernel<k_ns, k_cl, M>, dim3(k_cl), k_l2_nt, 0, 1,
-                             false, use_pdl, stream, ma, rt, counters);
+                launch_dense(mix_router_local_kernel<k_ns, k_router_cl, M>, dim3(k_router_cl),
+                             k_l2_nt, 0, 1, false, use_pdl, stream, ma, rt, counters);
             } else {
-                launch_dense(mix_router_kernel<k_ns, k_cl, M, k_hc>,
-                             dim3(static_cast<unsigned>(M + k_cl)), k_l2_nt, 0, 1, false, use_pdl,
-                             stream, ma, rt, counters);
+                launch_dense(mix_router_kernel<k_ns, k_router_cl, M, k_hc>,
+                             dim3(static_cast<unsigned>(M + k_router_cl)), k_l2_nt, 0, 1, false,
+                             use_pdl, stream, ma, rt, counters);
             }
         });
     });

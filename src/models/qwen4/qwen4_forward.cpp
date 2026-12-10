@@ -3,6 +3,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/log.h"
 #include "core/host/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/blas/blas.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <initializer_list>
 #include <optional>
 #include <vector>
@@ -1783,6 +1785,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     }
 
     int done = 0;
+    log::progress("prefill", "done=0 total=" + std::to_string(total));
     while (done < total) {
         if (req.cancel.is_requested()) {
             return PrefillResult{nullptr, done, true};
@@ -1907,6 +1910,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                                      chunk_toks.end());
         done += n;
         state_->cur_pos = pos0 + n;
+        log::progress("prefill",
+                      "done=" + std::to_string(done) + " total=" + std::to_string(total));
     }
 
     if (has_images) {

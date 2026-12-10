@@ -38,6 +38,8 @@ struct HudInFlight {
     bool prefilled = false;
     int prompt_tokens = 0;
     int reused_tokens = 0;
+    int prefill_done = 0;
+    int prefill_total = 0;
     int generated_tokens = 0;
     double elapsed_s = 0.0;
     double prefill_s = 0.0;
