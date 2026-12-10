@@ -167,6 +167,7 @@ bool is_tty(int fd) noexcept;
 bool is_tty_stdout() noexcept;
 int terminal_cols() noexcept;
 bool enable_vt_output() noexcept;
+bool enable_utf8_output() noexcept;
 
 std::filesystem::path home_dir();
 

@@ -92,11 +92,12 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
     gpu_val += format_commas(stats.max_ctx_tokens);
     gpu_val += " tok";
 
-    const std::array<std::pair<std::string_view, std::string>, 4> fields = {{
+    const std::array<std::pair<std::string_view, std::string>, 5> fields = {{
         {"model", std::move(model_val)},
         {"gpu", std::move(gpu_val)},
         {"drafter", drafter_label(stats) + std::string(sep) + parking_label(stats.parking)},
         {"listen", std::string(url)},
+        {"license", std::string("BUSL-1.1 (free < $1M)") + std::string(sep) + "enterprise@scrapegraphai.com"},
     }};
 
     std::string out;
@@ -127,7 +128,7 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
             out += lbl;
             out += palette::reset;
             out += "  ";
-            out += palette::bone100;
+            out += (fields[i].first == "license" ? palette::smoke400 : palette::bone100);
             out += fields[i].second;
             out += palette::reset;
         } else {

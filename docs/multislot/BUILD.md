@@ -1,6 +1,6 @@
 # Build and launch
 
-This branch is pinned to Seppia v0.6.3. It is a source release, and its native `--version` remains `0.6.3`; record the checkout commit to distinguish it from upstream.
+This production fork keeps the published name `multislot-v0.6.3` for continuity, while the integrated source is based on Seppia upstream through commit `2582038be933811be79ea593e87638ebe423ecee` (the v0.6.4 source line). The owner's current Z8 deployment uses the previously validated v0.6.3-based source with two 150,000-token slots. The original multi-slot implementation was GPU-validated before this integration; this combined source has not been deployed or GPU-validated. Record the checkout commit to distinguish it from upstream and from the validated deployment source.
 
 ## Requirements
 
@@ -48,6 +48,8 @@ Do not substitute another model, quantization or PLE format when attempting to r
 | `MAX_QUEUE` | `4` | Waiting positions beyond the actual serving slots |
 
 The example is deliberately explicit and does not install services, configure a firewall, modify power/clocks/fans, allocate a RAM disk, or pick NUMA nodes for the host. On the tested dual-socket machine the PLE file was already staged entirely on node 0 and expert host mappings were interleaved across nodes 0 and 1. Those are deployment choices, not hardcoded CPU requirements of the engine.
+
+See [upstream integration status](UPSTREAM_INTEGRATION.md) for the merged source scope and validation boundary.
 
 ## Verify actual capacity
 

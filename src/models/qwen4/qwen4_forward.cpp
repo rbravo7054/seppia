@@ -3,6 +3,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/log.h"
 #include "core/host/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/blas/blas.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <initializer_list>
 #include <optional>
 #include <vector>
@@ -1768,6 +1770,7 @@ Qwen4Runtime::PrefillContinuation Qwen4Runtime::begin_prefill(
     out.result = PrefillResult{nullptr, 0, false};
     const int full_len = req.start_pos + total;
     const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id : 248056;
+    log::progress("prefill", "done=0 total=" + std::to_string(total));
 
     if (req.start_pos < static_cast<int>(state_->token_history.size())) {
         state_->token_history.resize(static_cast<std::size_t>(req.start_pos));
@@ -1954,6 +1957,8 @@ void Qwen4Runtime::step_prefill(PrefillContinuation& ctn) {
                                  chunk_toks.end());
     ctn.processed += n;
     state_->cur_pos = pos0 + n;
+    log::progress("prefill", "done=" + std::to_string(ctn.processed) +
+                                  " total=" + std::to_string(ctn.total));
     ctn.result = PrefillResult{ctn.processed == ctn.total ? state_->dev_logits : nullptr,
                                ctn.processed, false};
     if (ctn.processed == ctn.total) {

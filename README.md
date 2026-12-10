@@ -1,12 +1,12 @@
-# Seppia: experimental native multi-slot serving
+# Seppia: production native multi-slot fork
 
 I wanted to run two independent agents on one GPU while keeping Seppia's fast decoding and avoiding a second copy of the model. This branch adds native serving slots with shared model and drafter weights, separate conversation state, and cooperative scheduling.
 
 We developed and tested it through a human-in-the-loop collaboration with Codex agents. It is running on my Linux workstation with two 150,000-token slots. The source is intended to be useful beyond that workstation; the measured results below come from one RTX 3090 system.
 
-**Status:** experimental, source-only fork of Seppia v0.6.3. Tested with Qwen4-35B-A3B UD-Q4_K_XL and DFlash2 on Linux/SM86. Two slots have native GPU validation; larger slot counts and other GPU/OS combinations need testing. Scheduling shares execution resources; this is not packed target batching or a promise of double throughput.
+**Status:** production fork for configurable native multi-slot Qwen4 serving, deployed on the owner's Z8 workstation with two 150,000-token slots and intended for the owner's finished systems. The deployed engine is the previously validated v0.6.3-based source; the current source is updated through upstream v0.6.4 and has not been deployed or GPU-validated. Slot count is configurable with `--slots N` and defaults to one; two slots were GPU-validated on Qwen4-35B-A3B UD-Q4_K_XL with DFlash2 on Linux/SM86. Two is the validated configuration, not a fixed architectural maximum. Larger counts depend on per-slot memory and mode checks and have not been GPU-tested. Other GPU/OS combinations also need testing. Scheduling shares execution resources; this is not packed target batching or a promise of double throughput.
 
-Upstream is [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia). The engine source matches our validated revision `591f39f7ae35261c8ad5ff95129d90aa2b86e17c`, based on upstream `d42194aed7479cf794520764b5d1d5e0fd26c704`. This release adds portable examples, a direct-native check client and sanitized results. The engine still reports `seppia v0.6.3`; identify this fork by its branch/commit as well as the version string.
+Upstream is [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia). The published multi-slot source snapshot is `87d43898e417903fc044470a021dc86bd6d5b3a9`, descended from `bce0ae5fc1020c80117af3a257e6f5a37af939c7`; the deployed, native-validated engine revision is `591f39f7ae35261c8ad5ff95129d90aa2b86e17c`, based on upstream `d42194aed7479cf794520764b5d1d5e0fd26c704`. The current integration merges upstream `2582038be933811be79ea593e87638ebe423ecee`. It adds upstream v0.6.4 changes while retaining native multi-slot scheduling, DFlash2 isolation and the suffix/corpus paths. New builds report `seppia v0.6.4`; the currently deployed validated build remains v0.6.3. Identify a checkout by its branch and commit as well as its version string.
 
 ## What changed
 
@@ -20,7 +20,7 @@ Multi-slot mode currently requires the Qwen4 model family and an explicit fixed 
 
 ## Size of the enhancement
 
-Compared with upstream `d42194aed7479cf794520764b5d1d5e0fd26c704`, the published multi-slot implementation at `bce0ae5fc1020c80117af3a257e6f5a37af939c7` has the following Git diff line counts:
+The original published multi-slot implementation at `bce0ae5fc1020c80117af3a257e6f5a37af939c7`, compared with upstream `d42194aed7479cf794520764b5d1d5e0fd26c704`, has the following snapshot-pinned Git diff line counts. These counts describe that original feature snapshot, not the v0.6.4 integration:
 
 | Area | Added | Removed | Net increase |
 | --- | ---: | ---: | ---: |
@@ -33,7 +33,7 @@ Counts come from `git diff --numstat` and include comments and blank lines. Docu
 
 ## Measured results
 
-All figures below use the existing Unsloth **UD-Q4_K_XL** weights and **Q8_0 PLE** table, FP8 KV and DFlash2. No expert skipping or output-forcing bias was enabled. Natural-output performance tests used temperature 0 and thinking disabled.
+All figures below are historical results from the original v0.6.3-based source using the existing Unsloth **UD-Q4_K_XL** weights and **Q8_0 PLE** table, FP8 KV and DFlash2. They do not measure the v0.6.4 integration. No expert skipping or output-forcing bias was enabled. Natural-output performance tests used temperature 0 and thinking disabled.
 
 | Test | Result |
 | --- | --- |
@@ -68,7 +68,7 @@ bash examples/serve-qwen4-multislot.sh
 
 The example uses loopback port 8003, two 150K slots, a 21 GiB VRAM budget and 24 GiB host KV parking with disk parking disabled. These are the tested 24 GiB-card settings, not automatic sizing for every GPU. Model, PLE and drafter assets are separate downloads under their own licenses.
 
-[Build requirements and configurable launcher](docs/multislot/BUILD.md) · [Architecture and correctness](docs/multislot/DESIGN.md)
+[Build requirements and configurable launcher](docs/multislot/BUILD.md) · [Architecture and correctness](docs/multislot/DESIGN.md) · [Upstream integration status](docs/multislot/UPSTREAM_INTEGRATION.md)
 
 ## Tests
 
@@ -98,6 +98,6 @@ Only Linux/RTX 3090 GPU execution and two slots are validated here. Upstream bui
 
 ## License and attribution
 
-Seppia and these derivative engine changes remain subject to the included [Business Source License 1.1](LICENSE), including its Additional Use Grant and production-use restrictions. This is source-available software, not an unrestricted Apache/MIT release. Preserve upstream notices and third-party licenses. Model weights are not included.
+Seppia and these derivative engine changes remain subject to the included [Business Source License 1.1](LICENSE), including its Additional Use Grant and production-use restrictions. This is source-available software, not an unrestricted Apache/MIT release. Preserve upstream notices and third-party licenses. Model weights are not included. The complete [upstream README](README.upstream.md) retains its enterprise call to action; the upstream [enterprise terms](ENTERPRISE.md) are retained unchanged.
 
 The original [upstream README](README.upstream.md), [contribution requirements](CONTRIBUTING.md) and [third-party notices](THIRD_PARTY_NOTICES.txt) are retained. Publishing this fork does not sign an upstream CLA or imply upstream endorsement.

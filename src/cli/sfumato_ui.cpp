@@ -83,7 +83,8 @@ std::string render_levels(const std::vector<std::uint8_t>& levels, bool is_colou
 }
 
 bool has_colour() noexcept {
-    return os::is_tty_stdout() && os::env_var("NO_COLOR").empty() && os::enable_vt_output();
+    return os::is_tty_stdout() && os::env_var("NO_COLOR").empty() && os::enable_vt_output()
+           && os::enable_utf8_output();
 }
 
 std::string bayer_row(int row, bool is_colour) {

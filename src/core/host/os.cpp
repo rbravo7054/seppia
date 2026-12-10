@@ -1676,6 +1676,15 @@ bool enable_vt_output() noexcept {
 #endif
 }
 
+bool enable_utf8_output() noexcept {
+#ifdef _WIN32
+    if (::GetConsoleOutputCP() == CP_UTF8) return true;
+    return ::SetConsoleOutputCP(CP_UTF8) != 0;
+#else
+    return true;
+#endif
+}
+
 fs::path home_dir() {
     if (const std::string home = env_var("HOME"); !home.empty()) return fs::path(home);
 #ifdef _WIN32
